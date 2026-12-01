@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Аналитика продаж — сделки CRM</title>
+  <link rel="icon" href="/_gw/icon" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600;9..144,700&family=Manrope:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="page">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <div class="brand-text">
+          <h1 class="brand-title">Аналитика продаж</h1>
+          <p class="brand-sub" id="brandSub">Сделки CRM</p>
+        </div>
+      </div>
+      <div class="topbar-right" id="topbarRight">
+        <div class="updated" id="updatedLabel" hidden></div>
+      </div>
+    </header>
+
+    <section class="controls" aria-label="Фильтры">
+      <div class="scope" role="group" aria-label="Охват данных" id="scopeGroup">
+        <button class="seg seg-on" data-scope="mine">Мои сделки</button>
+        <button class="seg" data-scope="all">Весь портал</button>
+      </div>
+
+      <div class="period" role="group" aria-label="Период" id="periodGroup">
+        <button class="chip" data-preset="today">Сегодня</button>
+        <button class="chip" data-preset="7d">7 дней</button>
+        <button class="chip chip-on" data-preset="month">Месяц</button>
+        <button class="chip" data-preset="quarter">Квартал</button>
+        <button class="chip" data-preset="year">Год</button>
+        <button class="chip" data-preset="all">Всё время</button>
+        <span class="chip-sep" aria-hidden="true"></span>
+        <label class="datefield">
+          <span>с</span>
+          <input type="date" id="fromDate" />
+        </label>
+        <label class="datefield">
+          <span>по</span>
+          <input type="date" id="toDate" />
+        </label>
+        <button class="linkbtn" id="applyCustom" type="button">Применить</button>
+      </div>
+    </section>
+
+    <div class="notice" id="notice" hidden></div>
+
+    <main class="content">
+      <section class="kpis" aria-label="Ключевые показатели">
+        <article class="kpi-card">
+          <div class="kpi-head">
+            <span class="kpi-label">Открытые сделки</span>
+            <span class="kpi-rule" aria-hidden="true"></span>
+          </div>
+          <div class="kpi-value" id="kpiOpen">—</div>
+          <div class="kpi-sub" id="kpiOpenSub"></div>
+        </article>
+        <article class="kpi-card">
+          <div class="kpi-head">
+            <span class="kpi-label">Выиграно за период</span>
+            <span class="kpi-rule" aria-hidden="true"></span>
+          </div>
+          <div class="kpi-value" id="kpiWon">—</div>
+          <div class="kpi-sub" id="kpiWonSub"></div>
+        </article>
+        <article class="kpi-card">
+          <div class="kpi-head">
+            <span class="kpi-label">Средний чек</span>
+            <span class="kpi-rule" aria-hidden="true"></span>
+          </div>
+          <div class="kpi-value" id="kpiAvg">—</div>
+          <div class="kpi-sub" id="kpiAvgSub"></div>
+        </article>
+      </section>
+
+      <section class="panel funnel">
+        <div class="panel-head">
+          <h2 class="panel-title">Сводка по стадиям воронки</h2>
+          <span class="panel-meta" id="funnelMeta"></span>
+        </div>
+        <div class="funnel-list" id="funnelList"><div class="empty">Загружаем данные…</div></div>
+      </section>
+
+      <section class="panel recent">
+        <div class="panel-head">
+          <h2 class="panel-title">Последние сделки</h2>
+          <span class="panel-meta" id="recentMeta"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="deals" id="dealsTable">
+            <thead>
+              <tr>
+                <th class="col-title">Сделка</th>
+                <th class="col-num">Сумма</th>
+                <th>Стадия</th>
+                <th>Ответственный</th>
+                <th>Создана</th>
+              </tr>
+            </thead>
+            <tbody id="dealsBody"></tbody>
+          </table>
+        </div>
+        <div class="empty" id="dealsEmpty" hidden>За выбранный период сделок нет</div>
+      </section>
+    </main>
+
+    <footer class="foot">
+      <span id="footNote">Данные портала Битрикс24, обновляются автоматически.</span>
+    </footer>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>
