@@ -1,0 +1,10 @@
+{
+  "name": "crm-deals-dashboard",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Встраиваемый в Битрикс24 дашборд аналитики по сделкам CRM",
+  "scripts": {
+    "start": "node server.js"
+  }
+}

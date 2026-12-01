@@ -1,0 +1,7 @@
+node_modules/
+.env
+*.log
+.opencode/
+*.zip
+*.7z
+*.bundle

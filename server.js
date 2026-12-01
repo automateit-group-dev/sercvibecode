@@ -1,0 +1,631 @@
+import http from "node:http";
+import { readFile } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// Загрузка `.env` для локального запуска: ищем вверх от файла сервера, а не от рабочей
+// директории. На сервере `.env` нет вовсе — три управляемые переменные приходят через
+// окружение процесса, и там эти значения уже в process.env, поэтому файл не читается.
+function loadEnvUpwards(startDir, maxLevels = 4) {
+  let dir = path.resolve(startDir);
+  for (let level = 0; level <= maxLevels; level += 1) {
+    const file = path.join(dir, ".env");
+    if (existsSync(file)) {
+      try {
+        for (const line of readFileSync(file, "utf8").split(/\r?\n/)) {
+          const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(line.trim());
+          if (!m || m[1] in process.env) continue;
+          process.env[m[1]] = m[2].replace(/^(["'])(.*)\1$/, "$2");
+        }
+      } catch {
+        // Нечитаемый файл — считаем отсутствующим.
+      }
+      return file;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+const KEY_FROM_ENVIRONMENT = typeof process.env.BITRIX_API_KEY === "string" && process.env.BITRIX_API_KEY !== "";
+const ENV_FILE = loadEnvUpwards(__dirname);
+
+const PORT = process.env.PORT || 3000;
+const BASE = process.env.BITRIX_API_BASE_URL || "";
+const KEY = process.env.BITRIX_API_KEY || "";
+const PORTAL_DOMAIN = process.env.BITRIX_PORTAL_DOMAIN || "";
+const PUBLIC_DIR = path.join(__dirname, "public");
+
+const MIME_BY_EXT = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+};
+
+const PORTAL_TIMEOUT_MS = Number(process.env.PORTAL_TIMEOUT_MS || 180_000);
+const BASE_REFRESH_MS = 30 * 60_000;
+const SNAPSHOT_REFRESH_MS = 5 * 60_000;
+
+console.log(
+  KEY
+    ? `portal key loaded from ${KEY_FROM_ENVIRONMENT ? "the environment" : ENV_FILE}`
+    : `NO portal key: ${ENV_FILE ? `${ENV_FILE} has no BITRIX_API_KEY` : "no .env found and none in the environment"}` +
+      " — /api/* will report the missing key until it appears",
+);
+
+// ---- portal access ---------------------------------------------------------
+
+class PortalError extends Error {
+  constructor(kind, message, status, extra = {}) {
+    super(message);
+    this.kind = kind;
+    this.status = status ?? null;
+    this.code = extra.code ?? null;
+    this.scope = extra.scope ?? null;
+    this.userMessage = extra.userMessage ?? null;
+    this.switchUrl = extra.switchUrl ?? null;
+  }
+}
+
+const KIND_BY_CODE = new Map([
+  ["MISSING_API_KEY", "no_key"],
+  ["TOKEN_MISSING", "no_portal_access"],
+  ["SCOPE_DENIED", "scope_denied"],
+  ["WRITE_BLOCKED_READONLY_KEY", "read_only_key"],
+  ["BITRIX_ACCESS_DENIED", "access_denied"],
+  ["B24_TARIFF_RESTRICTION", "tariff"],
+]);
+
+function missingScope(message, details) {
+  if (typeof details.requiredScope === "string") return details.requiredScope;
+  const m = /(?:'|")([\w:-]+(?:\.[\w:-]+)*)(?:'|")/.exec(message)
+    || /\b(vibe:[\w-]+(?:\.[\w-]+)*)/.exec(message)
+    || /scope:\s*([\w:-]+(?:\.[\w:-]+)*)/i.exec(message);
+  return m ? m[1] : null;
+}
+
+function cabinetLink(switchUrl) {
+  if (typeof switchUrl !== "string" || !switchUrl) return null;
+  try {
+    const origin = new URL(BASE).origin;
+    const url = new URL(switchUrl, origin);
+    return url.origin === origin ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function toPortalError(status, data) {
+  const nested = data?.error && typeof data.error === "object" ? data.error : {};
+  const code = nested.code ?? data?.code ?? null;
+  const message = nested.message ?? (typeof data?.error === "string" ? data.error : null) ?? `portal_error_${status}`;
+  const details = nested.details ?? data?.details ?? {};
+  const userMessage = [nested.userMessage, data?.userMessage].find((v) => typeof v === "string" && v.trim()) ?? null;
+  const kind = status === 429 ? "rate_limited"
+    : KIND_BY_CODE.get(code) ?? (status === 401 ? "denied" : status === 403 ? "forbidden" : "portal_error");
+  return new PortalError(kind, message, status, {
+    code,
+    userMessage,
+    scope: kind === "scope_denied" ? missingScope(message, details) : null,
+    switchUrl: kind === "read_only_key" ? cabinetLink(details.switchUrl) : null,
+  });
+}
+
+async function portal(pathname, { method = "GET", body } = {}) {
+  if (!KEY || !BASE) throw new PortalError("no_key", "portal env vars are absent");
+  // Все обращения к порталу — чтения. На 429 повторяем с экспоненциальной паузой
+  // (1с → 2с → 4с) и с учётом заголовков Retry-After / X-RateLimit-*, как требует
+  // принцип «уважайте rate limit».
+  const MAX_ATTEMPTS = 3;
+  for (let attempt = 1; ; attempt += 1) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), PORTAL_TIMEOUT_MS);
+    const startedAt = Date.now();
+    let res;
+    try {
+      res = await fetch(`${BASE}${pathname}`, {
+        method,
+        headers: {
+          "X-Api-Key": KEY,
+          Accept: "application/json",
+          ...(body ? { "Content-Type": "application/json" } : {}),
+        },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+        signal: ctl.signal,
+      });
+    } catch (err) {
+      clearTimeout(timer);
+      const kind = err?.name === "AbortError" ? "timeout" : "unreachable";
+      throw new PortalError(kind, `${pathname} ${kind} after ${Date.now() - startedAt}ms`);
+    }
+    clearTimeout(timer);
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+    if (res.status === 429 && attempt < MAX_ATTEMPTS) {
+      const delay = retryAfterMs(res) ?? 1000 * 2 ** (attempt - 1);
+      console.log(`[portal] ${pathname} 429 -> retry ${attempt} after ${delay}ms`);
+      await sleep(delay);
+      continue;
+    }
+    if (!res.ok) throw toPortalError(res.status, data);
+    console.log(`[portal] ${pathname} -> ${res.status} in ${Date.now() - startedAt}ms`);
+    return data?.data ?? data;
+  }
+}
+
+function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+
+// Заголовки ограничения: Retry-After в секундах либо X-RateLimit-Reset (сможет быть
+// epoch-seconds или миллисекундами). Возвращает задержку в мс или null, если заголовка нет.
+function retryAfterMs(res) {
+  const ra = res.headers.get("retry-after");
+  if (ra) {
+    const n = Number(ra);
+    if (Number.isFinite(n) && n >= 0) return Math.min(n * 1000, 30_000);
+  }
+  const reset = res.headers.get("x-ratelimit-reset");
+  if (reset) {
+    const n = Number(reset);
+    if (Number.isFinite(n) && n > 0) {
+      const ms = n > 10_000 ? n : n * 1000; // epoch-мс или секунды до сброса
+      return Math.min(ms, 30_000);
+    }
+  }
+  return null;
+}
+
+const HTTP_BY_KIND = {
+  no_key: 503, timeout: 504, unreachable: 504, rate_limited: 429, portal_error: 502,
+  denied: 403, no_portal_access: 403, scope_denied: 403, read_only_key: 403,
+  access_denied: 403, tariff: 403, forbidden: 403,
+};
+const TEXT_BY_KIND = {
+  no_key: "Приложение запущено без ключа приложения — данные портала недоступны.",
+  timeout: "Портал отвечает дольше обычного, данные ещё не обновились. Он под нагрузкой — попробуйте через несколько минут.",
+  unreachable: "Не удалось связаться с порталом. Похоже на временный сбой сети.",
+  rate_limited: "Слишком много запросов к порталу. Данные обновятся через несколько минут.",
+  denied: "Ключ приложения больше не действует: он отозван, истёк или недействителен. Переподключение Битрикс24 его не заменит: привяжите в карточке «Приложение» действующий ключ с нужными правами и опубликуйте приложение заново.",
+  no_portal_access: "У ключа приложения нет действующего подключения к порталу Битрикс24. Причина видна на странице ключа в кабинете VibeCode; иногда доступ должен выдать администратор портала. Переподключать Битрикс24 не нужно: у приложения свой ключ.",
+  scope_denied: "Ключу приложения не хватает права на эти данные. Добавьте нужное право ключу в кабинете VibeCode или привяжите в карточке «Приложение» ключ с нужным правом и опубликуйте приложение заново. Переподключать Битрикс24 не нужно: у приложения свой ключ.",
+  read_only_key: "Ключ приложения открыт только на чтение, поэтому запись не выполнена. Переключите ключ приложения на чтение и запись в кабинете VibeCode.",
+  access_denied: "Битрикс24 отказал в доступе: у сотрудника, от имени которого работает приложение, нет прав на эти данные. Права выдаёт администратор портала.",
+  tariff: "Тариф портала Битрикс24 не включает эту возможность.",
+  forbidden: "Платформа VibeCode отказала в доступе к данным портала.",
+  portal_error: "Портал вернул ошибку при запросе данных.",
+};
+
+function failureText(error) {
+  if (!error) return null;
+  if (error.userMessage) return error.userMessage;
+  if (error.kind === "scope_denied" && error.scope) {
+    return `Ключу приложения не хватает права «${error.scope}». Добавьте это право ключу в кабинете VibeCode или привяжите в карточке «Приложение» ключ с этим правом и опубликуйте приложение заново. Переподключать Битрикс24 не нужно: у приложения свой ключ.`;
+  }
+  if (error.kind === "read_only_key" && error.switchUrl) {
+    return `${TEXT_BY_KIND.read_only_key} Страница ключа: ${error.switchUrl}`;
+  }
+  return TEXT_BY_KIND[error.kind] || TEXT_BY_KIND.portal_error;
+}
+
+// ---- base reference data (stages, users, me) --------------------------------
+
+// Справочник стадий: code -> {name, semantics, sort}. Ключ — это statusId строки
+// справочника ("NEW", "WON", "LOSE" для основной воронки, "C7:NEW" для доп.).
+const stageMap = new Map();
+const FALLBACK_STAGES = {
+  NEW: { name: "Новая", semantics: "" },
+  PREPARATION: { name: "Предоплата собрана", semantics: "" },
+  PREPAYMENT_INVOICE: { name: "Счёт предоплаты", semantics: "" },
+  EXECUTING: { name: "В работе", semantics: "" },
+  FINAL_INVOICE: { name: "Счёт в работу", semantics: "" },
+  WON: { name: "Успешно реализовано", semantics: "S" },
+  LOSE: { name: "Сделка провалена", semantics: "F" },
+};
+
+const userMap = new Map(); // id -> "Имя Фамилия"
+let me = null;
+let baseReady = false;
+let baseError = null;
+
+// Идентичность приходит из заголовков Gateway (X-Vibe-*), а не из query-параметров,
+// которые может подделать клиент. Значение с префиксом net_/share:/vibe: — это НЕ id
+// в портале, в фильтры REST такую подставлять нельзя.
+function headerValue(req, name) {
+  const v = req.headers[name] || req.headers[name.toLowerCase()];
+  return v == null ? "" : String(v);
+}
+
+function viewerContext(req) {
+  const rawId = headerValue(req, "x-vibe-user-id");
+  const encodedName = headerValue(req, "x-vibe-user-name-encoded");
+  const auth = headerValue(req, "x-vibe-authorization");
+  let id = null;
+  if (/^\d+$/.test(rawId)) id = Number(rawId);
+  let name = null;
+  if (encodedName) {
+    try { name = decodeURIComponent(encodedName); } catch { name = encodedName; }
+  }
+  return { id, name: name || null, auth: auth || null };
+}
+
+function userName(u) {
+  const parts = [u?.name, u?.lastName].filter((v) => typeof v === "string" && v.trim());
+  return parts.join(" ") || (u?.id ? `Пользователь #${u.id}` : "—");
+}
+
+async function loadStages(entityId) {
+  const rows = await portal("/statuses/search", {
+    method: "POST",
+    body: { filter: { entityId }, limit: 500 },
+  });
+  const list = Array.isArray(rows) ? rows : [];
+  for (const r of list) {
+    if (r == null || r.statusId === null || r.statusId === undefined) continue;
+    stageMap.set(String(r.statusId), {
+      name: (typeof r.name === "string" && r.name.trim()) ? r.name : String(r.statusId),
+      semantics: typeof r.semantics === "string" ? r.semantics : "",
+      sort: Number.isFinite(Number(r.sort)) ? Number(r.sort) : Infinity,
+    });
+  }
+}
+
+async function refreshBase() {
+  try {
+    const mine = await portal("/users/me");
+    if (mine && mine.id != null) me = mine;
+    baseReady = true;
+    baseError = null;
+  } catch (err) {
+    baseError = { kind: err.kind || "portal_error", message: err.message };
+    console.log(`[base] users/me failed: ${err.kind} — ${err.message}`);
+  }
+  try {
+    const users = await portal("/users/search", {
+      method: "POST",
+      body: { limit: 5000, select: ["id", "name", "lastName"] },
+    });
+    const list = Array.isArray(users) ? users : [];
+    for (const u of list) if (u && u.id != null) userMap.set(u.id, userName(u));
+  } catch (err) {
+    console.log(`[base] users list failed: ${err.kind} — ${err.message}`);
+  }
+  try {
+    let categories = [];
+    try {
+      const cats = await portal("/deal-categories", { method: "GET" });
+      categories = Array.isArray(cats) ? cats : [];
+    } catch (err) {
+      console.log(`[base] deal-categories failed: ${err.kind} — ${err.message}`);
+    }
+    await loadStages("DEAL_STAGE");
+    for (const c of categories) {
+      if (c && c.id != null) {
+        try { await loadStages(`DEAL_STAGE_${c.id}`); } catch (err) { /* non-fatal */ }
+      }
+    }
+  } catch (err) {
+    console.log(`[base] stages failed: ${err.kind} — ${err.message}`);
+  }
+}
+
+function stageInfo(code) {
+  const info = stageMap.get(String(code));
+  if (info) return info;
+  const fb = FALLBACK_STAGES[String(code)] || { name: String(code), semantics: "" };
+  return { name: fb.name, semantics: fb.semantics, sort: Infinity };
+}
+
+function isOpenSemantics(sem) {
+  return sem === "" || sem === "P";
+}
+
+// ---- per-period cache -------------------------------------------------------
+// Период, охват и (для «Моих сделок») идентичность текущего пользователя — ключ запроса.
+// Портал медленный, поэтому сбор всегда идёт в фоне, а посетителю отдаётся готовый
+// снимок или 202 "загружается". Для "mine" ключ включает viewerId, чтобы каждый
+// сотрудник видел только свои сделки, а не данные владельца ключа.
+const periodCache = new Map();
+const CACHE_MAX = 20;
+
+function periodKey(scope, from, to, viewerId) {
+  const who = scope === "mine" ? (viewerId != null ? String(viewerId) : "key") : "*";
+  return `${scope}|${who}|${from || "*"}|${to || "*"}`;
+}
+
+function dateFilter(from, to) {
+  if (from && to) return { $gte: `${from}T00:00:00`, $lte: `${to}T23:59:59` };
+  if (from) return { $gte: `${from}T00:00:00` };
+  if (to) return { $lte: `${to}T23:59:59` };
+  return undefined;
+}
+
+function visibleFilter(scope, from, to, viewerId) {
+  const filter = {};
+  const created = dateFilter(from, to);
+  if (created) filter.createdAt = created;
+  if (scope === "mine") {
+    const id = viewerId ?? (me && me.id != null ? me.id : null);
+    if (id != null) filter.assignedById = id;
+  }
+  return filter;
+}
+
+function sealCache() {
+  const keys = [...periodCache.keys()];
+  while (periodCache.size > CACHE_MAX) {
+    // Удаляем самую старую запись (по времени последнего обновления).
+    keys.sort((a, b) => (periodCache.get(b).at || 0) - (periodCache.get(a).at || 0));
+    const toDrop = keys.pop();
+    if (toDrop) periodCache.delete(toDrop);
+  }
+}
+
+async function buildPeriod(scope, from, to, viewerId) {
+  const key = periodKey(scope, from, to, viewerId);
+  const entry = periodCache.get(key) || { data: null, at: 0, error: null, truncated: false, building: true };
+  entry.building = true;
+  periodCache.set(key, entry);
+  try {
+    const filter = visibleFilter(scope, from, to, viewerId);
+
+    // Агрегация по стадиям: количество и сумма. Числа — только из /deals/aggregate.
+    const agg = (await portal("/deals/aggregate", {
+      method: "POST",
+      body: {
+        aggregate: [{ field: "*", function: "count" }, { field: "amount", function: "sum" }],
+        groupBy: "stageId",
+        ...(Object.keys(filter).length ? { filter } : {}),
+      },
+    })) || {};
+    const groups = Array.isArray(agg.groups) ? agg.groups : [];
+    const aggMeta = agg.meta || {};
+    const truncated = Boolean(aggMeta.truncated);
+
+    let totalCount = Number.isFinite(Number(agg.count)) ? Number(agg.count) : 0;
+    const byStage = [];
+    let openSum = 0;
+    let openCount = 0;
+    let wonCount = 0;
+    let wonSum = 0;
+    let totalSum = 0;
+    for (const g of groups) {
+      const code = g.stageId != null ? String(g.stageId) : (g.key != null ? String(g.key) : null);
+      if (code == null) continue;
+      const info = stageInfo(code);
+      const count = Number.isFinite(Number(g.count)) ? Number(g.count) : 0;
+      const sum = Number.isFinite(Number(g.amount ?? g.sum)) ? Number(g.amount ?? g.sum) : 0;
+      if (isOpenSemantics(info.semantics)) { openSum += sum; openCount += count; }
+      if (info.semantics === "S") { wonCount += count; wonSum += sum; }
+      totalSum += sum;
+      byStage.push({
+        code,
+        name: info.name,
+        semantics: info.semantics,
+        sort: info.sort,
+        count,
+        sum,
+      });
+    }
+    if (!totalCount) totalCount = byStage.reduce((acc, s) => acc + s.count, 0);
+    byStage.sort((a, b) => (a.sort - b.sort) || a.name.localeCompare(b.name, "ru"));
+
+    // Последние 20 сделок за период.
+    const recentRows = await portal("/deals/search", {
+      method: "POST",
+      body: {
+        ...(Object.keys(filter).length ? { filter } : {}),
+        sort: { createdAt: "desc" },
+        limit: 20,
+        select: ["id", "title", "amount", "currency", "stageId", "assignedById", "createdAt"],
+      },
+    });
+    const recentList = Array.isArray(recentRows) ? recentRows : [];
+    const recent = recentList.map((d) => ({
+      id: d.id,
+      title: d.title || `Сделка #${d.id}`,
+      amount: Number.isFinite(Number(d.amount)) ? Number(d.amount) : 0,
+      currency: d.currency || "RUB",
+      stageId: d.stageId != null ? String(d.stageId) : "",
+      stageName: d.stageId != null ? stageInfo(d.stageId).name : "—",
+      responsible: d.assignedById != null ? (userMap.get(d.assignedById) || `Пользователь #${d.assignedById}`) : "Не назначен",
+      responsibleId: d.assignedById != null ? d.assignedById : null,
+      createdAt: d.createdAt || null,
+    }));
+
+    const avgCheck = totalCount > 0 ? totalSum / totalCount : 0;
+    entry.data = {
+      generatedAt: new Date().toISOString(),
+      scope,
+      from,
+      to,
+      totals: {
+        totalCount,
+        totalSum,
+        openSum,
+        openCount,
+        wonCount,
+        wonSum,
+        avgCheck,
+      },
+      funnel: byStage,
+      recent,
+      truncated,
+    };
+    entry.at = Date.now();
+    entry.error = null;
+    entry.truncated = truncated;
+    console.log(`[period] ${key} built: ${totalCount} deals, ${byStage.length} stages, ${recent.length} recent`);
+  } catch (err) {
+    entry.error = {
+      kind: err.kind || "portal_error", message: err.message, code: err.code ?? null,
+      scope: err.scope ?? null, userMessage: err.userMessage ?? null, switchUrl: err.switchUrl ?? null,
+    };
+    console.log(`[period] ${key} failed: ${entry.error.kind}${entry.error.code ? ` (${entry.error.code})` : ""} — ${err.message}`);
+  } finally {
+    entry.building = false;
+    sealCache();
+  }
+}
+
+// ---- http server ------------------------------------------------------------
+
+const server = http.createServer(async (req, res) => {
+  try {
+    let url;
+    try {
+      url = new URL(req.url, "http://localhost");
+    } catch {
+      res.writeHead(400).end("Bad request");
+      return;
+    }
+
+    if (url.pathname === "/api/config") {
+      const viewer = viewerContext(req);
+      const viewerName = viewer.name || (me ? userName(me) : null);
+      const viewerId = viewer.id != null ? viewer.id : (me && me.id != null ? me.id : null);
+      const body = {
+        portal: PORTAL_DOMAIN,
+        me: viewerId != null ? { id: viewerId, name: viewerName } : null,
+        viewerId,
+        baseReady,
+        baseWarning: baseError ? failureText(baseError) : null,
+        periodLabel: viewerName ? `${viewerName} · ${PORTAL_DOMAIN || "портал"}` : null,
+      };
+      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(body));
+      return;
+    }
+
+    // Самопроверка перед сдачей (принцип «GET /v1/me как точка самопроверки»):
+    // пробрасываем токен Gateway (X-Vibe-Authorization) в GET /v1/me, чтобы увидеть
+    // фактический тип ключа, скоупы и режим доступа текущего пользователя.
+    if (url.pathname === "/api/selfcheck") {
+      const viewer = viewerContext(req);
+      let meInfo = null;
+      if (viewer.auth && BASE) {
+        try {
+          const origin = new URL(BASE).origin;
+          const ctl = new AbortController();
+          const timer = setTimeout(() => ctl.abort(), 15_000);
+          const r = await fetch(`${origin}/v1/me`, {
+            headers: { Authorization: viewer.auth, Accept: "application/json" },
+            signal: ctl.signal,
+          });
+          clearTimeout(timer);
+          const j = await r.json().catch(() => null);
+          meInfo = { status: r.status, data: j && j.data ? j.data : j };
+        } catch (err) {
+          meInfo = { error: err?.name === "AbortError" ? "timeout" : (err?.message || "error") };
+        }
+      } else {
+        meInfo = { notice: "Нет заголовка X-Vibe-Authorization — самопроверка доступна только внутри шлюза (встроенное приложение)." };
+      }
+      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(JSON.stringify({ viewer: { id: viewer.id, name: viewer.name }, me: meInfo }));
+      return;
+    }
+
+    if (url.pathname === "/api/dashboard") {
+      const viewer = viewerContext(req);
+      const scope = url.searchParams.get("scope") === "mine" ? "mine" : "all";
+      const rawFrom = url.searchParams.get("from") || "";
+      const rawTo = url.searchParams.get("to") || "";
+      const from = /^\d{4}-\d{2}-\d{2}$/.test(rawFrom) ? rawFrom : "";
+      const to = /^\d{4}-\d{2}-\d{2}$/.test(rawTo) ? rawTo : "";
+      const viewerId = scope === "mine" ? viewer.id : null;
+      const key = periodKey(scope, from, to, viewerId);
+      const entry = periodCache.get(key) || { data: null, at: 0, error: null, truncated: false, building: false };
+      const meta = {
+        scope, from, to, building: entry.building,
+        updatedAt: entry.at ? new Date(entry.at).toISOString() : null,
+        ageMs: entry.at ? Date.now() - entry.at : null,
+        warning: entry.error ? failureText(entry.error) : (entry.truncated ? "Срок слишком широкий, показатели посчитаны по неполному срезу — сузьте период для точности." : null),
+      };
+      if (entry.data) {
+        if (Date.now() - entry.at > SNAPSHOT_REFRESH_MS && !entry.building) {
+          void buildPeriod(scope, from, to, viewerId);
+        }
+        res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+        res.end(JSON.stringify({ ...entry.data, meta }));
+        return;
+      }
+      if (!entry.building) {
+        periodCache.set(key, { data: null, at: 0, error: null, truncated: false, building: true });
+        void buildPeriod(scope, from, to, viewerId);
+      }
+      const loadingMeta = { ...meta, building: true };
+      res.writeHead(202, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Данные ещё загружаются. Портал отвечает медленно — это нормально, подождите.", meta: loadingMeta }));
+      return;
+    }
+
+    if (url.pathname === "/api/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        ok: true,
+        keyPresent: Boolean(KEY),
+        keySource: KEY ? (KEY_FROM_ENVIRONMENT ? "environment" : ENV_FILE) : null,
+        baseUrlPresent: Boolean(BASE),
+        portalTimeoutMs: PORTAL_TIMEOUT_MS,
+        base: { me: me ? String(me.id) : null, stages: stageMap.size, users: userMap.size, baseReady },
+        periodCacheSize: periodCache.size,
+      }));
+      return;
+    }
+
+    // static
+    const rel = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
+    const isDotfile = rel.split("/").some((seg) => seg.startsWith("."));
+    const filePath = path.resolve(PUBLIC_DIR, rel);
+    const insidePublic = filePath === PUBLIC_DIR || filePath.startsWith(PUBLIC_DIR + path.sep);
+    if (isDotfile || !insidePublic) {
+      res.writeHead(403).end("Forbidden");
+      return;
+    }
+    try {
+      const file = await readFile(filePath);
+      const type = MIME_BY_EXT[path.extname(filePath).toLowerCase()] || "application/octet-stream";
+      res.writeHead(200, { "Content-Type": type });
+      res.end(file);
+    } catch (err) {
+      if (err && err.code === "ENOENT") {
+        res.writeHead(404).end("Not found");
+      } else {
+        console.log(`[static] ${rel} failed: ${err?.code || err?.message || err}`);
+        res.writeHead(500).end("Internal error");
+      }
+    }
+  } catch (err) {
+    // Любая неожиданная ошибка — не роняем процесс, возвращаем читаемый 500 и
+    // пишем причину в лог (виден в vibecode_logs и через /api/health).
+    console.log(`[request] ${req.method} ${req.url} failed: ${err?.stack || err?.message || err}`);
+    try { res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" }); } catch { /* headers already sent */ }
+    res.end("Internal server error");
+  }
+});
+
+server.listen(PORT, () => console.log(`listening on ${PORT}`));
+
+// Фон прочнее: не даём случайной отложенной ошибке уронить всю публикацию.
+process.on("unhandledRejection", (err) => {
+  console.log(`[process] unhandledRejection: ${err?.stack || err?.message || err}`);
+});
+process.on("uncaughtException", (err) => {
+  console.log(`[process] uncaughtException: ${err?.stack || err?.message || err}`);
+});
+
+void refreshBase();
+setInterval(() => void refreshBase(), BASE_REFRESH_MS).unref();
