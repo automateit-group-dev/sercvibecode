@@ -24,6 +24,45 @@
 3. Нажать «Деплой». Приложение слушает `process.env.PORT || 3000`, зависимостей нет —
    `npm install` мгновенный, `npm start` поднимает сервер.
 
+### Вывод `GET /v1/me` (без ключа)
+
+```
+type: "personal"
+portal: "avtomatizatory.bitrix24.ru"
+b24Credentials: { ready: true }
+scopes: ["crm","task","tasks","im","imbot","imopenlines","imconnector","call","telephony",
+"bizproc","calendar","timeman","catalog","sale","lists","disk","user","user_basic",
+"user_brief","user.userfield","department","landing","documentgenerator","sign.b2e",
+"sonet_group","log","vote","ai_admin","biconnector","booking","delivery","pay_system",
+"main","userfieldconfig","humanresources","mail","note","contact_center","bizprocdesigner",
+"vibe:infra","vibe:storage"]
+```
+
+Обратите внимание: это **сессионный ключ платформы** (`personal`), который Коворк выдал
+для публикации; он несёт широкий набор скоупов по умолчанию — не приложение их
+запросило. Код приложения обращается только к эндпоинтам `crm` и `user`. Для
+промышленной эксплуатации рекомендуется отдельный ключ в режиме `READONLY` с двумя
+скоупами — `crm` и `user`; код от этого не меняется.
+
+## 1a. История git
+
+Разработка велась без git, поэтому репозиторий собран из сохранённого кода
+(как и допускает регламент): `git init`, затем коммиты по слоям, итоговая версия —
+последняя.
+
+```
+e118674 Документация: описание решения, скоупы, ограничения, инструкция проверяющему
+5cc889f Карточка каталога: описание и иконка приложения
+d45e057 Интерфейс дашборда: КПЭ, сводка по стадиям, последние сделки, фильтр периода
+e52db10 Каркас сервера: BFF к порталу, фоновая агрегация по стадиям, кэш снимков
+```
+
+- Полная история передаётся файлом **`solution.bundle`** (`git bundle create solution.bundle --all`),
+  проверка: `git bundle verify solution.bundle`, клонирование: `git clone solution.bundle repo`.
+- В истории нет ключей и секретов: `.env` в `.gitignore` и в коммиты не попадал;
+  сквозной поиск по всем коммитам (`git log -p --all`) шаблонов `vibe_api_…`,
+  `vibe_app_…`, `X-Api-Key: <значение>` совпадений не дал.
+
 ## 2. Исходный код
 
 Архив: `analytics-sales-source.zip` (в корне этой папки). Внутри — только исходники:
@@ -38,6 +77,8 @@
 | `README.md` | Описание, скоупы, деплой, проверка |
 | `DELIVERY.md` | Этот документ |
 | `vibecode.json`, `icon.svg` | Карточка каталога и иконка |
+
+История: `solution.bundle` (git bundle, все коммиты ветки `main`).
 
 **Секретов в архиве нет:** `.env`, `.opencode/`, `node_modules/`, старые архивы и логи
 исключены. Ключ читается только из переменных окружения (`BITRIX_API_KEY`,
