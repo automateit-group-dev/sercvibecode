@@ -59,6 +59,14 @@ const PORTAL_TIMEOUT_MS = Number(process.env.PORTAL_TIMEOUT_MS || 180_000);
 const BASE_REFRESH_MS = 30 * 60_000;
 const SNAPSHOT_REFRESH_MS = 5 * 60_000;
 
+// Минимальный набор скоупов, который РЕАЛЬНО нужен приложению. Скоупы не объявляются
+// кодом — они принадлежат ключу, — поэтому здесь они зафиксированы как константа:
+// по ней /api/health и /api/selfcheck показывают, что коду требуется только это, а
+// любые другие права у ключа — избыточные и к приложению отношения не имеют.
+//   crm  — сделки и стадии: /deals/aggregate, /deals/search, /statuses/search, /deal-categories
+//   user — ответственные и текущий пользователь: /users/search, /users/me
+const REQUIRED_SCOPES = Object.freeze(["crm", "user"]);
+
 console.log(
   KEY
     ? `portal key loaded from ${KEY_FROM_ENVIRONMENT ? "the environment" : ENV_FILE}`
@@ -526,7 +534,20 @@ const server = http.createServer(async (req, res) => {
           });
           clearTimeout(timer);
           const j = await r.json().catch(() => null);
-          meInfo = { status: r.status, data: j && j.data ? j.data : j };
+          const payload = j && j.data ? j.data : j;
+          const actual = Array.isArray(payload?.scopes) ? payload.scopes : null;
+          // Сверяем фактические права ключа с минимально необходимыми: missing —
+          // приложению не хватит прав, extra — права ключа, которые приложение не
+          // использует и которые надо убрать, выпустив ключ только с crm и user.
+          const missing = actual ? REQUIRED_SCOPES.filter((s) => !actual.includes(s)) : null;
+          const extra = actual ? actual.filter((s) => !REQUIRED_SCOPES.includes(s)) : null;
+          meInfo = {
+            status: r.status,
+            data: payload,
+            requiredScopes: REQUIRED_SCOPES,
+            missingScopes: missing,
+            extraScopes: extra,
+          };
         } catch (err) {
           meInfo = { error: err?.name === "AbortError" ? "timeout" : (err?.message || "error") };
         }
@@ -580,6 +601,7 @@ const server = http.createServer(async (req, res) => {
         keySource: KEY ? (KEY_FROM_ENVIRONMENT ? "environment" : ENV_FILE) : null,
         baseUrlPresent: Boolean(BASE),
         portalTimeoutMs: PORTAL_TIMEOUT_MS,
+        requiredScopes: REQUIRED_SCOPES,
         base: { me: me ? String(me.id) : null, stages: stageMap.size, users: userMap.size, baseReady },
         periodCacheSize: periodCache.size,
       }));
