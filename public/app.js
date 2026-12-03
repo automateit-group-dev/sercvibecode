@@ -9,6 +9,7 @@ const state = {
   to: "",
   portal: "",
   me: null,
+  accessMode: null,
   currency: "RUB",
   timer: null,
 };
@@ -67,6 +68,25 @@ function showError(text) {
   $("dealsEmpty").hidden = false;
   $("dealsEmpty").textContent = "Данные временно недоступны.";
   setNotice(text, true);
+}
+
+// Нет подтверждённой сессии сотрудника: приложение не читает CRM ключом владельца,
+// поэтому данные не показываются вообще — только объяснение, что делать.
+function showSessionRequired(text) {
+  clearTimeout(state.timer);
+  $("kpiOpen").textContent = "—";
+  $("kpiWon").textContent = "—";
+  $("kpiAvg").textContent = "—";
+  $("kpiOpenSub").textContent = "";
+  $("kpiWonSub").textContent = "";
+  $("kpiAvgSub").textContent = "";
+  $("funnelList").innerHTML = '<div class="empty">Данные доступны только в сессии сотрудника</div>';
+  $("funnelMeta").textContent = "";
+  $("dealsBody").innerHTML = "";
+  $("dealsEmpty").hidden = false;
+  $("dealsEmpty").textContent = "Откройте приложение из Битрикс24.";
+  $("updatedLabel").hidden = true;
+  setNotice(text || "Откройте приложение из Битрикс24: CRM читается правами сотрудника, и без подтверждённой сессии доступ закрыт.", true);
 }
 function setNotice(text, isError) {
   const n = $("notice");
@@ -234,6 +254,10 @@ async function loadDashboard() {
     setNotice("Не удалось связаться с сервером.", true);
     return;
   }
+  if (res.status === 401) {
+    showSessionRequired(json && json.error);
+    return;
+  }
   if (res.status === 202) {
     showLoading();
     if (json && json.meta) showUpdated(json.meta);
@@ -297,9 +321,18 @@ async function initConfig() {
   try {
     const res = await fetch("/api/config", { cache: "no-store" });
     const cfg = await res.json();
+    if (res.status === 401) { showSessionRequired(cfg && cfg.error); return; }
+    state.accessMode = cfg.accessMode || null;
     state.portal = cfg.portal || "";
     state.me = cfg.me ? { id: cfg.me.id } : null;
     $("brandSub").textContent = cfg.periodLabel || "Сделки CRM";
+    const badge = $("accessMode");
+    if (cfg.accessMode) {
+      badge.hidden = false;
+      badge.classList.toggle("owner", cfg.accessMode === "owner");
+      badge.textContent = cfg.accessMode === "owner" ? "Только владелец ключа" : "Права сотрудника";
+      badge.title = cfg.accessNotice || "";
+    }
     if (cfg.baseWarning) setNotice(cfg.baseWarning, false);
     // Конфиг может прийти позже первого снимка — перерисуем, чтобы появились
     // ссылки на портал и подсветка «моих» сделок.

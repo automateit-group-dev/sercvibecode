@@ -1,4 +1,5 @@
 import http from "node:http";
+import crypto from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -67,6 +68,15 @@ const SNAPSHOT_REFRESH_MS = 5 * 60_000;
 //   user — ответственные и текущий пользователь: /users/search, /users/me
 const REQUIRED_SCOPES = Object.freeze(["crm", "user"]);
 
+// Модель доступа:
+//   portal (по умолчанию) — многопользовательская. CRM читается правами вошедшего
+//     сотрудника: сессию шлюза (X-Vibe-Authorization) передаём в Vibe API как есть.
+//     Ключ приложения (vibe_app_…) нужен только для публикации; без сессии — 401.
+//   owner — дашборд только для владельца личного ключа. Запросы идут ключом
+//     приложения (READONLY), сервер не подставляет никого, доступ к приложению
+//     ограничивается OWNER_ONLY на стороне платформы.
+const ACCESS_MODE = String(process.env.APP_ACCESS_MODE || "portal").toLowerCase() === "owner" ? "owner" : "portal";
+
 console.log(
   KEY
     ? `portal key loaded from ${KEY_FROM_ENVIRONMENT ? "the environment" : ENV_FILE}`
@@ -132,8 +142,13 @@ function toPortalError(status, data) {
   });
 }
 
-async function portal(pathname, { method = "GET", body } = {}) {
-  if (!KEY || !BASE) throw new PortalError("no_key", "portal env vars are absent");
+// `auth` — подтверждённая сессия сотрудника из шлюза ("Bearer vibe_session_…").
+// В режиме portal она обязательна: запрос к Vibe API идёт от лица сотрудника, и
+// права CRM применяются его, а не владельца ключа.
+async function portal(pathname, { method = "GET", body, auth } = {}) {
+  if (!BASE) throw new PortalError("no_key", "BITRIX_API_BASE_URL is absent");
+  if (ACCESS_MODE === "owner" && !KEY) throw new PortalError("no_key", "BITRIX_API_KEY is absent");
+  if (ACCESS_MODE !== "owner" && !auth) throw new PortalError("no_session", `${pathname} called without an employee session`);
   // Все обращения к порталу — чтения. На 429 повторяем с экспоненциальной паузой
   // (1с → 2с → 4с) и с учётом заголовков Retry-After / X-RateLimit-*, как требует
   // принцип «уважайте rate limit».
@@ -147,7 +162,7 @@ async function portal(pathname, { method = "GET", body } = {}) {
       res = await fetch(`${BASE}${pathname}`, {
         method,
         headers: {
-          "X-Api-Key": KEY,
+          ...(auth ? { Authorization: auth } : { "X-Api-Key": KEY }),
           Accept: "application/json",
           ...(body ? { "Content-Type": "application/json" } : {}),
         },
@@ -200,6 +215,7 @@ const HTTP_BY_KIND = {
   no_key: 503, timeout: 504, unreachable: 504, rate_limited: 429, portal_error: 502,
   denied: 403, no_portal_access: 403, scope_denied: 403, read_only_key: 403,
   access_denied: 403, tariff: 403, forbidden: 403,
+  no_session: 401,
 };
 const TEXT_BY_KIND = {
   no_key: "Приложение запущено без ключа приложения — данные портала недоступны.",
@@ -214,6 +230,7 @@ const TEXT_BY_KIND = {
   tariff: "Тариф портала Битрикс24 не включает эту возможность.",
   forbidden: "Платформа VibeCode отказала в доступе к данным портала.",
   portal_error: "Портал вернул ошибку при запросе данных.",
+  no_session: "Нужна сессия сотрудника: откройте приложение из Битрикс24. Прямой доступ без подтверждённой сессии не разрешён.",
 };
 
 function failureText(error) {
@@ -230,9 +247,7 @@ function failureText(error) {
 
 // ---- base reference data (stages, users, me) --------------------------------
 
-// Справочник стадий: code -> {name, semantics, sort}. Ключ — это statusId строки
-// справочника ("NEW", "WON", "LOSE" для основной воронки, "C7:NEW" для доп.).
-const stageMap = new Map();
+// Стадии: сам справочник живёт в контексте доступа (см. ниже), общий только фолбэк.
 const FALLBACK_STAGES = {
   NEW: { name: "Новая", semantics: "" },
   PREPARATION: { name: "Предоплата собрана", semantics: "" },
@@ -243,30 +258,11 @@ const FALLBACK_STAGES = {
   LOSE: { name: "Сделка провалена", semantics: "F" },
 };
 
-const userMap = new Map(); // id -> "Имя Фамилия"
-let me = null;
-let baseReady = false;
-let baseError = null;
-
 // Идентичность приходит из заголовков Gateway (X-Vibe-*), а не из query-параметров,
-// которые может подделать клиент. Значение с префиксом net_/share:/vibe: — это НЕ id
-// в портале, в фильтры REST такую подставлять нельзя.
+// которые может подделать клиент.
 function headerValue(req, name) {
   const v = req.headers[name] || req.headers[name.toLowerCase()];
   return v == null ? "" : String(v);
-}
-
-function viewerContext(req) {
-  const rawId = headerValue(req, "x-vibe-user-id");
-  const encodedName = headerValue(req, "x-vibe-user-name-encoded");
-  const auth = headerValue(req, "x-vibe-authorization");
-  let id = null;
-  if (/^\d+$/.test(rawId)) id = Number(rawId);
-  let name = null;
-  if (encodedName) {
-    try { name = decodeURIComponent(encodedName); } catch { name = encodedName; }
-  }
-  return { id, name: name || null, auth: auth || null };
 }
 
 function userName(u) {
@@ -274,15 +270,101 @@ function userName(u) {
   return parts.join(" ") || (u?.id ? `Пользователь #${u.id}` : "—");
 }
 
-async function loadStages(entityId) {
+function tokenHash(value) {
+  return crypto.createHash("sha256").update(String(value)).digest("hex").slice(0, 16);
+}
+
+// ---- сессия сотрудника ------------------------------------------------------
+
+const SESSION_TTL_MS = 60_000;
+const sessionCache = new Map(); // hash -> {hash, auth, userId, name, scopes, mode, checkedAt}
+let ownerIdentity = null;       // {id, name, at} — только для режима owner
+
+// Проверка сессии: GET /v1/me с пробросом Authorization из заголовка шлюза.
+// Возвращает фактические id, имя, скоупы и accessMode — им и доверяем.
+async function fetchMe(auth) {
+  if (!BASE) throw new PortalError("no_key", "BITRIX_API_BASE_URL is absent");
+  const origin = new URL(BASE).origin;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 20_000);
+  try {
+    const r = await fetch(`${origin}/v1/me`, {
+      headers: { Authorization: auth, Accept: "application/json" },
+      signal: ctl.signal,
+    });
+    const j = await r.json().catch(() => null);
+    if (!r.ok) throw toPortalError(r.status, j);
+    return j && j.data ? j.data : j;
+  } catch (err) {
+    if (err instanceof PortalError) throw err;
+    throw new PortalError(err?.name === "AbortError" ? "timeout" : "unreachable", `v1/me failed: ${err?.message || err}`);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Сессия сотрудника из шлюза. null — сессии нет (в режиме portal это 401 у вызывающего).
+async function resolveSession(req) {
+  if (ACCESS_MODE === "owner") {
+    if (!KEY) throw new PortalError("no_key", "owner mode without BITRIX_API_KEY");
+    if (!ownerIdentity || Date.now() - ownerIdentity.at > 10 * 60_000) {
+      const payload = await portal("/users/me", {});
+      const id = payload && payload.id != null ? Number(payload.id) : null;
+      ownerIdentity = { id, name: payload ? userName(payload) : null, at: Date.now() };
+    }
+    return { mode: "owner", hash: "owner", auth: null, userId: ownerIdentity.id, name: ownerIdentity.name, scopes: null };
+  }
+
+  const auth = headerValue(req, "x-vibe-authorization");
+  if (!auth) return null;
+  const hash = tokenHash(auth);
+  const cached = sessionCache.get(hash);
+  if (cached && Date.now() - cached.checkedAt < SESSION_TTL_MS) return cached;
+
+  const payload = await fetchMe(auth);
+  const userId = payload && payload.id != null ? Number(payload.id) : null;
+  const session = {
+    mode: "portal",
+    hash,
+    auth,
+    userId,
+    name: payload ? userName(payload) : null,
+    scopes: Array.isArray(payload?.scopes) ? payload.scopes : null,
+    accessMode: payload?.accessMode ?? null,
+    checkedAt: Date.now(),
+  };
+  sessionCache.set(hash, session);
+  return session;
+}
+
+// ---- контекст доступа: справочники и снимки у каждого свои -------------------
+
+const contexts = new Map(); // "owner" | "s_<hash>" -> {stages, users, ready, loadedAt, loading}
+
+function contextKey(session) {
+  return session.mode === "owner" ? "owner" : `s_${session.hash}`;
+}
+
+function contextFor(session) {
+  const key = contextKey(session);
+  let ctx = contexts.get(key);
+  if (!ctx) {
+    ctx = { stages: new Map(), users: new Map(), ready: false, loadedAt: 0, loading: null };
+    contexts.set(key, ctx);
+  }
+  return ctx;
+}
+
+async function loadStages(ctx, entityId, auth) {
   const rows = await portal("/statuses/search", {
     method: "POST",
     body: { filter: { entityId }, limit: 500 },
+    auth,
   });
   const list = Array.isArray(rows) ? rows : [];
   for (const r of list) {
     if (r == null || r.statusId === null || r.statusId === undefined) continue;
-    stageMap.set(String(r.statusId), {
+    ctx.stages.set(String(r.statusId), {
       name: (typeof r.name === "string" && r.name.trim()) ? r.name : String(r.statusId),
       semantics: typeof r.semantics === "string" ? r.semantics : "",
       sort: Number.isFinite(Number(r.sort)) ? Number(r.sort) : Infinity,
@@ -290,47 +372,56 @@ async function loadStages(entityId) {
   }
 }
 
-async function refreshBase() {
-  try {
-    const mine = await portal("/users/me");
-    if (mine && mine.id != null) me = mine;
-    baseReady = true;
-    baseError = null;
-  } catch (err) {
-    baseError = { kind: err.kind || "portal_error", message: err.message };
-    console.log(`[base] users/me failed: ${err.kind} — ${err.message}`);
-  }
+// Справочники грузятся правами того же контекста, что и данные: у каждого сотрудника
+// свои доступные пользователи и стадии, поэтому общий кэш здесь недопустим.
+async function loadContext(session, ctx) {
   try {
     const users = await portal("/users/search", {
       method: "POST",
       body: { limit: 5000, select: ["id", "name", "lastName"] },
+      auth: session.auth,
     });
     const list = Array.isArray(users) ? users : [];
-    for (const u of list) if (u && u.id != null) userMap.set(u.id, userName(u));
+    for (const u of list) if (u && u.id != null) ctx.users.set(u.id, userName(u));
   } catch (err) {
-    console.log(`[base] users list failed: ${err.kind} — ${err.message}`);
+    console.log(`[ctx] users failed (${contextKey(session)}): ${err.kind} — ${err.message}`);
   }
   try {
     let categories = [];
     try {
-      const cats = await portal("/deal-categories", { method: "GET" });
+      const cats = await portal("/deal-categories", { method: "GET", auth: session.auth });
       categories = Array.isArray(cats) ? cats : [];
     } catch (err) {
-      console.log(`[base] deal-categories failed: ${err.kind} — ${err.message}`);
+      console.log(`[ctx] deal-categories failed (${contextKey(session)}): ${err.kind} — ${err.message}`);
     }
-    await loadStages("DEAL_STAGE");
+    await loadStages(ctx, "DEAL_STAGE", session.auth);
     for (const c of categories) {
       if (c && c.id != null) {
-        try { await loadStages(`DEAL_STAGE_${c.id}`); } catch (err) { /* non-fatal */ }
+        try { await loadStages(ctx, `DEAL_STAGE_${c.id}`, session.auth); } catch { /* non-fatal */ }
       }
     }
   } catch (err) {
-    console.log(`[base] stages failed: ${err.kind} — ${err.message}`);
+    console.log(`[ctx] stages failed (${contextKey(session)}): ${err.kind} — ${err.message}`);
   }
+  ctx.ready = true;
+  ctx.loadedAt = Date.now();
 }
 
-function stageInfo(code) {
-  const info = stageMap.get(String(code));
+async function ensureContext(session) {
+  const ctx = contextFor(session);
+  const fresh = ctx.ready && Date.now() - ctx.loadedAt < BASE_REFRESH_MS;
+  if (fresh) return ctx;
+  if (!ctx.loading) {
+    ctx.loading = loadContext(session, ctx)
+      .catch((err) => console.log(`[ctx] load failed (${contextKey(session)}): ${err?.message || err}`))
+      .finally(() => { ctx.loading = null; });
+  }
+  if (!ctx.ready) await ctx.loading.catch(() => {});
+  return ctx;
+}
+
+function stageInfo(ctx, code) {
+  const info = ctx?.stages?.get(String(code));
   if (info) return info;
   const fb = FALLBACK_STAGES[String(code)] || { name: String(code), semantics: "" };
   return { name: fb.name, semantics: fb.semantics, sort: Infinity };
@@ -341,16 +432,16 @@ function isOpenSemantics(sem) {
 }
 
 // ---- per-period cache -------------------------------------------------------
-// Период, охват и (для «Моих сделок») идентичность текущего пользователя — ключ запроса.
-// Портал медленный, поэтому сбор всегда идёт в фоне, а посетителю отдаётся готовый
-// снимок или 202 "загружается". Для "mine" ключ включает viewerId, чтобы каждый
-// сотрудник видел только свои сделки, а не данные владельца ключа.
+// Ключ снимка включает КОНТЕКСТ ДОСТУПА: режим и хеш сессии сотрудника. Снимок,
+// собранный правами одного сотрудника, никогда не отдаётся другому — иначе права
+// при чтении CRM не применялись бы. Портал медленный: сбор идёт в фоне, посетителю
+// отдаётся готовый снимок или 202 «загружается».
 const periodCache = new Map();
-const CACHE_MAX = 20;
+const CACHE_MAX = 40;
 
-function periodKey(scope, from, to, viewerId) {
-  const who = scope === "mine" ? (viewerId != null ? String(viewerId) : "key") : "*";
-  return `${scope}|${who}|${from || "*"}|${to || "*"}`;
+function periodKey(session, scope, from, to, viewerId) {
+  const who = scope === "mine" ? (viewerId != null ? String(viewerId) : "anon") : "*";
+  return `${contextKey(session)}|${scope}|${who}|${from || "*"}|${to || "*"}`;
 }
 
 function dateFilter(from, to) {
@@ -364,9 +455,11 @@ function visibleFilter(scope, from, to, viewerId) {
   const filter = {};
   const created = dateFilter(from, to);
   if (created) filter.createdAt = created;
+  // Никакой подстановки владельца ключа: нет личности сотрудника — «Мои сделки»
+  // недоступны, и вызывающий получает явный отказ вместо чужих данных.
   if (scope === "mine") {
-    const id = viewerId ?? (me && me.id != null ? me.id : null);
-    if (id != null) filter.assignedById = id;
+    if (viewerId == null) throw new PortalError("no_session", "mine scope requires an employee identity");
+    filter.assignedById = viewerId;
   }
   return filter;
 }
@@ -381,12 +474,14 @@ function sealCache() {
   }
 }
 
-async function buildPeriod(scope, from, to, viewerId) {
-  const key = periodKey(scope, from, to, viewerId);
+async function buildPeriod(session, scope, from, to) {
+  const viewerId = session.userId != null ? session.userId : null;
+  const key = periodKey(session, scope, from, to, viewerId);
   const entry = periodCache.get(key) || { data: null, at: 0, error: null, truncated: false, building: true };
   entry.building = true;
   periodCache.set(key, entry);
   try {
+    const ctx = await ensureContext(session);
     const filter = visibleFilter(scope, from, to, viewerId);
 
     // Агрегация по стадиям: количество и сумма. Числа — только из /deals/aggregate.
@@ -397,6 +492,7 @@ async function buildPeriod(scope, from, to, viewerId) {
         groupBy: "stageId",
         ...(Object.keys(filter).length ? { filter } : {}),
       },
+      auth: session.auth,
     })) || {};
     const groups = Array.isArray(agg.groups) ? agg.groups : [];
     const aggMeta = agg.meta || {};
@@ -412,7 +508,7 @@ async function buildPeriod(scope, from, to, viewerId) {
     for (const g of groups) {
       const code = g.stageId != null ? String(g.stageId) : (g.key != null ? String(g.key) : null);
       if (code == null) continue;
-      const info = stageInfo(code);
+      const info = stageInfo(ctx, code);
       const count = Number.isFinite(Number(g.count)) ? Number(g.count) : 0;
       const sum = Number.isFinite(Number(g.amount ?? g.sum)) ? Number(g.amount ?? g.sum) : 0;
       if (isOpenSemantics(info.semantics)) { openSum += sum; openCount += count; }
@@ -439,6 +535,7 @@ async function buildPeriod(scope, from, to, viewerId) {
         limit: 20,
         select: ["id", "title", "amount", "currency", "stageId", "assignedById", "createdAt"],
       },
+      auth: session.auth,
     });
     const recentList = Array.isArray(recentRows) ? recentRows : [];
     const recent = recentList.map((d) => ({
@@ -447,8 +544,8 @@ async function buildPeriod(scope, from, to, viewerId) {
       amount: Number.isFinite(Number(d.amount)) ? Number(d.amount) : 0,
       currency: d.currency || "RUB",
       stageId: d.stageId != null ? String(d.stageId) : "",
-      stageName: d.stageId != null ? stageInfo(d.stageId).name : "—",
-      responsible: d.assignedById != null ? (userMap.get(d.assignedById) || `Пользователь #${d.assignedById}`) : "Не назначен",
+      stageName: d.stageId != null ? stageInfo(ctx, d.stageId).name : "—",
+      responsible: d.assignedById != null ? (ctx.users.get(d.assignedById) || `Пользователь #${d.assignedById}`) : "Не назначен",
       responsibleId: d.assignedById != null ? d.assignedById : null,
       createdAt: d.createdAt || null,
     }));
@@ -490,6 +587,15 @@ async function buildPeriod(scope, from, to, viewerId) {
 
 // ---- http server ------------------------------------------------------------
 
+function respondNoSession(res) {
+  res.writeHead(401, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+  res.end(JSON.stringify({
+    error: TEXT_BY_KIND.no_session,
+    code: "no_session",
+    accessMode: ACCESS_MODE,
+  }));
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     let url;
@@ -501,83 +607,74 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (url.pathname === "/api/config") {
-      const viewer = viewerContext(req);
-      const viewerName = viewer.name || (me ? userName(me) : null);
-      const viewerId = viewer.id != null ? viewer.id : (me && me.id != null ? me.id : null);
+      const session = await resolveSession(req);
+      if (!session) { respondNoSession(res); return; }
       const body = {
         portal: PORTAL_DOMAIN,
-        me: viewerId != null ? { id: viewerId, name: viewerName } : null,
-        viewerId,
-        baseReady,
-        baseWarning: baseError ? failureText(baseError) : null,
-        periodLabel: viewerName ? `${viewerName} · ${PORTAL_DOMAIN || "портал"}` : null,
+        accessMode: ACCESS_MODE,
+        sessionMode: session.mode,
+        me: session.userId != null ? { id: session.userId, name: session.name } : null,
+        viewerId: session.userId ?? null,
+        requiredScopes: REQUIRED_SCOPES,
+        accessNotice: ACCESS_MODE === "owner"
+          ? "Доступ только у владельца ключа (OWNER_ONLY): данные читаются личным ключом."
+          : "Доступ по правам сотрудника: CRM читается его сессией из Битрикс24.",
+        periodLabel: session.name ? `${session.name} · ${PORTAL_DOMAIN || "портал"}` : (PORTAL_DOMAIN || null),
       };
       res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
       res.end(JSON.stringify(body));
       return;
     }
 
-    // Самопроверка перед сдачей (принцип «GET /v1/me как точка самопроверки»):
-    // пробрасываем токен Gateway (X-Vibe-Authorization) в GET /v1/me, чтобы увидеть
-    // фактический тип ключа, скоупы и режим доступа текущего пользователя.
+    // Самопроверка: фактические права того контекста, которым читается CRM.
     if (url.pathname === "/api/selfcheck") {
-      const viewer = viewerContext(req);
-      let meInfo = null;
-      if (viewer.auth && BASE) {
+      const session = await resolveSession(req);
+      if (!session) { respondNoSession(res); return; }
+      let actual = session.scopes;
+      if (session.mode === "owner" && !actual) {
         try {
           const origin = new URL(BASE).origin;
-          const ctl = new AbortController();
-          const timer = setTimeout(() => ctl.abort(), 15_000);
-          const r = await fetch(`${origin}/v1/me`, {
-            headers: { Authorization: viewer.auth, Accept: "application/json" },
-            signal: ctl.signal,
-          });
-          clearTimeout(timer);
+          const r = await fetch(`${origin}/v1/me`, { headers: { "X-Api-Key": KEY, Accept: "application/json" } });
           const j = await r.json().catch(() => null);
-          const payload = j && j.data ? j.data : j;
-          const actual = Array.isArray(payload?.scopes) ? payload.scopes : null;
-          // Сверяем фактические права ключа с минимально необходимыми: missing —
-          // приложению не хватит прав, extra — права ключа, которые приложение не
-          // использует и которые надо убрать, выпустив ключ только с crm и user.
-          const missing = actual ? REQUIRED_SCOPES.filter((s) => !actual.includes(s)) : null;
-          const extra = actual ? actual.filter((s) => !REQUIRED_SCOPES.includes(s)) : null;
-          meInfo = {
-            status: r.status,
-            data: payload,
-            requiredScopes: REQUIRED_SCOPES,
-            missingScopes: missing,
-            extraScopes: extra,
-          };
-        } catch (err) {
-          meInfo = { error: err?.name === "AbortError" ? "timeout" : (err?.message || "error") };
-        }
-      } else {
-        meInfo = { notice: "Нет заголовка X-Vibe-Authorization — самопроверка доступна только внутри шлюза (встроенное приложение)." };
+          actual = Array.isArray(j?.data?.scopes) ? j.data.scopes : (Array.isArray(j?.scopes) ? j.scopes : null);
+        } catch { actual = null; }
       }
+      const missing = actual ? REQUIRED_SCOPES.filter((s) => !actual.includes(s)) : null;
+      const extra = actual ? actual.filter((s) => !REQUIRED_SCOPES.includes(s)) : null;
       res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-      res.end(JSON.stringify({ viewer: { id: viewer.id, name: viewer.name }, me: meInfo }));
+      res.end(JSON.stringify({
+        accessMode: ACCESS_MODE,
+        sessionMode: session.mode,
+        viewer: { id: session.userId, name: session.name },
+        requiredScopes: REQUIRED_SCOPES,
+        scopes: actual,
+        missingScopes: missing,
+        extraScopes: extra,
+      }));
       return;
     }
 
     if (url.pathname === "/api/dashboard") {
-      const viewer = viewerContext(req);
+      const session = await resolveSession(req);
+      if (!session) { respondNoSession(res); return; }
       const scope = url.searchParams.get("scope") === "mine" ? "mine" : "all";
+      if (scope === "mine" && session.userId == null) { respondNoSession(res); return; }
       const rawFrom = url.searchParams.get("from") || "";
       const rawTo = url.searchParams.get("to") || "";
       const from = /^\d{4}-\d{2}-\d{2}$/.test(rawFrom) ? rawFrom : "";
       const to = /^\d{4}-\d{2}-\d{2}$/.test(rawTo) ? rawTo : "";
-      const viewerId = scope === "mine" ? viewer.id : null;
-      const key = periodKey(scope, from, to, viewerId);
+      const viewerId = scope === "mine" ? session.userId : null;
+      const key = periodKey(session, scope, from, to, viewerId);
       const entry = periodCache.get(key) || { data: null, at: 0, error: null, truncated: false, building: false };
       const meta = {
-        scope, from, to, building: entry.building,
+        scope, from, to, building: entry.building, accessMode: ACCESS_MODE,
         updatedAt: entry.at ? new Date(entry.at).toISOString() : null,
         ageMs: entry.at ? Date.now() - entry.at : null,
         warning: entry.error ? failureText(entry.error) : (entry.truncated ? "Срок слишком широкий, показатели посчитаны по неполному срезу — сузьте период для точности." : null),
       };
       if (entry.data) {
         if (Date.now() - entry.at > SNAPSHOT_REFRESH_MS && !entry.building) {
-          void buildPeriod(scope, from, to, viewerId);
+          void buildPeriod(session, scope, from, to);
         }
         res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
         res.end(JSON.stringify({ ...entry.data, meta }));
@@ -585,7 +682,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (!entry.building) {
         periodCache.set(key, { data: null, at: 0, error: null, truncated: false, building: true });
-        void buildPeriod(scope, from, to, viewerId);
+        void buildPeriod(session, scope, from, to);
       }
       const loadingMeta = { ...meta, building: true };
       res.writeHead(202, { "Content-Type": "application/json" });
@@ -597,12 +694,13 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({
         ok: true,
+        accessMode: ACCESS_MODE,
         keyPresent: Boolean(KEY),
         keySource: KEY ? (KEY_FROM_ENVIRONMENT ? "environment" : ENV_FILE) : null,
         baseUrlPresent: Boolean(BASE),
         portalTimeoutMs: PORTAL_TIMEOUT_MS,
         requiredScopes: REQUIRED_SCOPES,
-        base: { me: me ? String(me.id) : null, stages: stageMap.size, users: userMap.size, baseReady },
+        contexts: contexts.size,
         periodCacheSize: periodCache.size,
       }));
       return;
@@ -649,5 +747,21 @@ process.on("uncaughtException", (err) => {
   console.log(`[process] uncaughtException: ${err?.stack || err?.message || err}`);
 });
 
-void refreshBase();
-setInterval(() => void refreshBase(), BASE_REFRESH_MS).unref();
+console.log(
+  ACCESS_MODE === "owner"
+    ? "access mode: owner (личный ключ, OWNER_ONLY — данные владельца ключа)"
+    : "access mode: portal (CRM читается правами сотрудника; без сессии — 401)",
+);
+
+// Чистим контексты и снимки неактивных сессий: кэш не должен превращаться в
+// неучтённую копию данных портала, собранную чужими правами.
+const CONTEXT_TTL_MS = 30 * 60_000;
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, ctx] of contexts) {
+    if (key !== "owner" && ctx.ready && now - ctx.loadedAt > CONTEXT_TTL_MS) contexts.delete(key);
+  }
+  for (const [hash, s] of sessionCache) {
+    if (now - s.checkedAt > CONTEXT_TTL_MS) sessionCache.delete(hash);
+  }
+}, 5 * 60_000).unref();

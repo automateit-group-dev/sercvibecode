@@ -77,6 +77,12 @@ body {
   border-radius: 999px; padding: 6px 12px;
 }
 .updated.warn { color: var(--amber); border-color: #e8cf9f; background: #fbf3e2; }
+.mode-badge {
+  font: 600 11px var(--sans); letter-spacing: .03em;
+  color: var(--accent-ink); background: #e6f2ec; border: 1px solid #c3e0d2;
+  border-radius: 999px; padding: 5px 11px; white-space: nowrap;
+}
+.mode-badge.owner { color: #7a5a1f; background: #fbf3e2; border-color: #e8cf9f; }
 /* ---- controls ---- */
 .controls {
   display: flex; flex-wrap: wrap; align-items: center; gap: 14px;
