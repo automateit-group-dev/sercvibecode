@@ -59,6 +59,14 @@ const MIME_BY_EXT = {
 const PORTAL_TIMEOUT_MS = Number(process.env.PORTAL_TIMEOUT_MS || 180_000);
 const BASE_REFRESH_MS = 30 * 60_000;
 const SNAPSHOT_REFRESH_MS = 5 * 60_000;
+// После неудачной сборки не зацикливаемся: повтор — только спустя кулдаун.
+const RETRY_COOLDOWN_MS = 30_000;
+// Отказы, после которых прежние данные нельзя показывать вообще: доступ отозван,
+// права не хватает, сессия не подтверждена.
+const AUTH_ERROR_KINDS = new Set([
+  "no_session", "denied", "no_portal_access", "scope_denied",
+  "read_only_key", "access_denied", "forbidden", "tariff",
+]);
 
 // Минимальный набор скоупов, который РЕАЛЬНО нужен приложению. Скоупы не объявляются
 // кодом — они принадлежат ключу, — поэтому здесь они зафиксированы как константа:
@@ -107,6 +115,11 @@ const KIND_BY_CODE = new Map([
   ["B24_TARIFF_RESTRICTION", "tariff"],
 ]);
 
+const LIMIT_CODES = new Set([
+  "LIMIT_EXCEEDED", "AGGREGATION_LIMIT", "TOO_MANY_RECORDS",
+  "QUERY_LIMIT_EXCEEDED", "MAX_RECORDS_EXCEEDED", "AGGREGATE_LIMIT_EXCEEDED",
+]);
+
 function missingScope(message, details) {
   if (typeof details.requiredScope === "string") return details.requiredScope;
   const m = /(?:'|")([\w:-]+(?:\.[\w:-]+)*)(?:'|")/.exec(message)
@@ -133,6 +146,7 @@ function toPortalError(status, data) {
   const details = nested.details ?? data?.details ?? {};
   const userMessage = [nested.userMessage, data?.userMessage].find((v) => typeof v === "string" && v.trim()) ?? null;
   const kind = status === 429 ? "rate_limited"
+    : (status === 413 || LIMIT_CODES.has(code)) ? "aggregation_limit"
     : KIND_BY_CODE.get(code) ?? (status === 401 ? "denied" : status === 403 ? "forbidden" : "portal_error");
   return new PortalError(kind, message, status, {
     code,
@@ -216,6 +230,7 @@ const HTTP_BY_KIND = {
   denied: 403, no_portal_access: 403, scope_denied: 403, read_only_key: 403,
   access_denied: 403, tariff: 403, forbidden: 403,
   no_session: 401,
+  aggregation_limit: 422,
 };
 const TEXT_BY_KIND = {
   no_key: "Приложение запущено без ключа приложения — данные портала недоступны.",
@@ -231,6 +246,7 @@ const TEXT_BY_KIND = {
   forbidden: "Платформа VibeCode отказала в доступе к данным портала.",
   portal_error: "Портал вернул ошибку при запросе данных.",
   no_session: "Нужна сессия сотрудника: откройте приложение из Битрикс24. Прямой доступ без подтверждённой сессии не разрешён.",
+  aggregation_limit: "Портал не смог посчитать такой большой период: превышен лимит агрегации. Сузьте период — например, выберите месяц или квартал вместо «всё время».",
 };
 
 function failureText(error) {
@@ -646,6 +662,13 @@ async function buildPeriod(session, scope, from, to, currencyParam) {
       kind: err.kind || "portal_error", message: err.message, code: err.code ?? null,
       scope: err.scope ?? null, userMessage: err.userMessage ?? null, switchUrl: err.switchUrl ?? null,
     };
+    entry.failedAt = Date.now();
+    // Отказ авторизации/прав: прежний снимок больше не действителен — его нельзя
+    // выдавать, иначе приложение показывало бы данные после 401/403.
+    if (AUTH_ERROR_KINDS.has(entry.error.kind)) {
+      entry.data = null;
+      entry.at = 0;
+    }
     console.log(`[period] ${key} failed: ${entry.error.kind}${entry.error.code ? ` (${entry.error.code})` : ""} — ${err.message}`);
   } finally {
     entry.building = false;
@@ -661,6 +684,22 @@ function respondNoSession(res) {
     error: TEXT_BY_KIND.no_session,
     code: "no_session",
     accessMode: ACCESS_MODE,
+  }));
+}
+
+// Терминальный отказ: понятный статус и текст, без повторов «сборка идёт».
+function sendFailure(res, error, retryAfterMs) {
+  const status = HTTP_BY_KIND[error.kind] || 502;
+  const hint = error.kind === "aggregation_limit"
+    ? "Сузьте период: выберите месяц или квартал вместо «всё время»."
+    : error.kind === "rate_limited" ? "Портал ограничил частоту запросов — повторите чуть позже." : null;
+  res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+  res.end(JSON.stringify({
+    error: failureText(error),
+    code: error.kind,
+    portalCode: error.code || null,
+    hint,
+    ...(Number.isFinite(retryAfterMs) ? { retryAfterMs } : {}),
   }));
 }
 
@@ -735,13 +774,54 @@ const server = http.createServer(async (req, res) => {
       const currencyParam = /^[A-Za-z]{3}$/.test(rawCurrency) ? rawCurrency.toUpperCase() : "";
       const viewerId = scope === "mine" ? session.userId : null;
       const key = periodKey(session, scope, from, to, viewerId, currencyParam);
-      const entry = periodCache.get(key) || { data: null, at: 0, error: null, truncated: false, building: false };
+      let entry = periodCache.get(key);
+      if (!entry) {
+        entry = { data: null, at: 0, error: null, failedAt: 0, truncated: false, building: false };
+        periodCache.set(key, entry);
+      }
       const meta = {
         scope, from, to, currency: currencyParam || null, building: entry.building, accessMode: ACCESS_MODE,
         updatedAt: entry.at ? new Date(entry.at).toISOString() : null,
         ageMs: entry.at ? Date.now() - entry.at : null,
         warning: entry.error ? failureText(entry.error) : (entry.truncated ? "Срок слишком широкий, показатели посчитаны по неполному срезу — сузьте период для точности." : null),
       };
+
+      // Отказ доступа (сессия/права): прежний снимок недействителен — удаляем его и
+      // отвечаем понятным статусом, а не отдаём старые данные.
+      if (entry.error && AUTH_ERROR_KINDS.has(entry.error.kind)) {
+        periodCache.delete(key);
+        sendFailure(res, entry.error);
+        return;
+      }
+
+      // Сборка уже идёт — просим подождать (только пока она действительно идёт).
+      if (!entry.data && entry.building) {
+        res.writeHead(202, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          error: "Данные ещё загружаются. Портал отвечает медленно — это нормально, подождите.",
+          meta: { ...meta, building: true },
+        }));
+        return;
+      }
+
+      // Сборка завершилась ошибкой и данных нет — терминальный результат.
+      // Повтор запускаем только после кулдауна, чтобы не зацикливать сборку.
+      if (!entry.data && entry.error) {
+        const sinceFail = Date.now() - (entry.failedAt || 0);
+        if (sinceFail >= RETRY_COOLDOWN_MS) {
+          entry.error = null;
+          void buildPeriod(session, scope, from, to, currencyParam);
+          res.writeHead(202, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            error: "Повторяем сборку данных после сбоя. Подождите.",
+            meta: { ...meta, building: true },
+          }));
+          return;
+        }
+        sendFailure(res, entry.error, RETRY_COOLDOWN_MS - sinceFail);
+        return;
+      }
+
       if (entry.data) {
         if (Date.now() - entry.at > SNAPSHOT_REFRESH_MS && !entry.building) {
           void buildPeriod(session, scope, from, to, currencyParam);
@@ -750,13 +830,14 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({ ...entry.data, meta }));
         return;
       }
-      if (!entry.building) {
-        periodCache.set(key, { data: null, at: 0, error: null, truncated: false, building: true });
-        void buildPeriod(session, scope, from, to, currencyParam);
-      }
-      const loadingMeta = { ...meta, building: true };
+
+      // Данных нет и ошибки нет — первая сборка.
+      void buildPeriod(session, scope, from, to, currencyParam);
       res.writeHead(202, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Данные ещё загружаются. Портал отвечает медленно — это нормально, подождите.", meta: loadingMeta }));
+      res.end(JSON.stringify({
+        error: "Данные ещё загружаются. Портал отвечает медленно — это нормально, подождите.",
+        meta: { ...meta, building: true },
+      }));
       return;
     }
 

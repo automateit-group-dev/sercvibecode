@@ -12,6 +12,8 @@ const state = {
   accessMode: null,
   currency: "",
   currencies: [],
+  retries: 0,
+  retryDelay: 3500,
   timer: null,
 };
 
@@ -75,22 +77,35 @@ function showError(text) {
   setNotice(text, true);
 }
 
-// Нет подтверждённой сессии сотрудника: приложение не читает CRM ключом владельца,
-// поэтому данные не показываются вообще — только объяснение, что делать.
-function showSessionRequired(text) {
+// Полная очистка показателей: используется, когда данные больше недействительны
+// (отказ доступа, смена контекста), чтобы старые цифры не оставались на экране.
+function clearDashboardData(message) {
   clearTimeout(state.timer);
+  state.retries = 0;
+  lastJson = null;
+  lastSemantics = {};
   $("kpiOpen").textContent = "—";
   $("kpiWon").textContent = "—";
   $("kpiAvg").textContent = "—";
   $("kpiOpenSub").textContent = "";
   $("kpiWonSub").textContent = "";
   $("kpiAvgSub").textContent = "";
-  $("funnelList").innerHTML = '<div class="empty">Данные доступны только в сессии сотрудника</div>';
+  $("funnelList").innerHTML = `<div class="empty">${escapeHtml(message || "Данных нет")}</div>`;
   $("funnelMeta").textContent = "";
   $("dealsBody").innerHTML = "";
   $("dealsEmpty").hidden = false;
-  $("dealsEmpty").textContent = "Откройте приложение из Битрикс24.";
+  $("dealsEmpty").textContent = message || "Данных нет";
   $("updatedLabel").hidden = true;
+  const box = $("currencyGroup");
+  if (box) { box.hidden = true; box.innerHTML = ""; }
+  state.currency = "";
+  state.currencies = [];
+}
+
+// Нет подтверждённой сессии сотрудника: приложение не читает CRM ключом владельца,
+// поэтому данные не показываются вообще — только объяснение, что делать.
+function showSessionRequired(text) {
+  clearDashboardData("Данные доступны только в сессии сотрудника");
   setNotice(text || "Откройте приложение из Битрикс24: CRM читается правами сотрудника, и без подтверждённой сессии доступ закрыт.", true);
 }
 function setNotice(text, isError) {
@@ -295,6 +310,12 @@ async function loadDashboard() {
     showSessionRequired(json && json.error);
     return;
   }
+  if (res.status === 403) {
+    // Отказ доступа: прежние данные недействительны — убираем их с экрана.
+    clearDashboardData("Доступ к данным портала закрыт");
+    setNotice((json && json.error) || "Доступ к данным портала закрыт. Проверьте права приложения.", true);
+    return;
+  }
   if (res.status === 202) {
     showLoading();
     if (json && json.meta) showUpdated(json.meta);
@@ -302,11 +323,15 @@ async function loadDashboard() {
     return;
   }
   if (!res.ok) {
-    showError((json && json.error) || `Ошибка ${res.status}`);
+    const hint = json && json.hint ? ` ${json.hint}` : "";
+    showError(((json && json.error) || `Ошибка ${res.status}`) + hint);
     if (json && json.meta) showUpdated(json.meta);
+    state.retries = 0;
     return;
   }
   clearTimeout(state.timer);
+  state.retries = 0;
+  state.retryDelay = 3500;
   render(json);
   if (json.meta) {
     showUpdated(json.meta);
@@ -316,7 +341,16 @@ async function loadDashboard() {
 
 function scheduleRetry() {
   clearTimeout(state.timer);
-  state.timer = setTimeout(loadDashboard, 3500);
+  state.retries = (state.retries || 0) + 1;
+  // Не повторяем бесконечно: после нескольких попыток показываем понятный итог,
+  // а не бесконечное «загружается».
+  if (state.retries > 25) {
+    showError("Сборка данных не завершилась. Обновите страницу или сузьте период — например, выберите месяц вместо «всё время».");
+    state.retries = 0;
+    return;
+  }
+  state.retryDelay = Math.min(Math.round(state.retryDelay * 1.2), 12_000);
+  state.timer = setTimeout(loadDashboard, state.retryDelay);
 }
 
 // ---- controls ----
