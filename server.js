@@ -439,9 +439,9 @@ function isOpenSemantics(sem) {
 const periodCache = new Map();
 const CACHE_MAX = 40;
 
-function periodKey(session, scope, from, to, viewerId) {
+function periodKey(session, scope, from, to, viewerId, currency) {
   const who = scope === "mine" ? (viewerId != null ? String(viewerId) : "anon") : "*";
-  return `${contextKey(session)}|${scope}|${who}|${from || "*"}|${to || "*"}`;
+  return `${contextKey(session)}|${scope}|${who}|${from || "*"}|${to || "*"}|${currency || "*"}`;
 }
 
 function dateFilter(from, to) {
@@ -474,9 +474,57 @@ function sealCache() {
   }
 }
 
-async function buildPeriod(session, scope, from, to) {
+// Vibe API отдаёт агрегаты в groups[].aggregates.<field>.<function>:
+//   aggregates["*"].count, aggregates.amount.sum.
+// Функция возвращает { present, value }: отсутствующее значение — это НЕ ноль,
+// поэтому такие суммы нельзя складывать и нельзя показывать как 0.
+function parseAggValue(raw) {
+  if (raw === null || raw === undefined) return { present: false, value: 0 };
+  if (typeof raw === "string" && raw.trim() === "") return { present: false, value: 0 };
+  const n = Number(raw);
+  return Number.isFinite(n) ? { present: true, value: n } : { present: false, value: 0 };
+}
+
+function aggregateValue(group, field, fn) {
+  const node = group && group.aggregates ? group.aggregates[field] : null;
+  if (node && node[fn] !== undefined) return parseAggValue(node[fn]);
+  // Запасные формы ответа: плоские group[fn] / group[field] (старые сборки прокси).
+  if (group && group[fn] !== undefined) return parseAggValue(group[fn]);
+  if (group && field !== "amount" && group[field] !== undefined) return parseAggValue(group[field]);
+  return { present: false, value: 0 };
+}
+
+function groupKeyOf(group, field) {
+  const raw = group?.[field] ?? group?.key ?? null;
+  return raw === null || raw === undefined ? null : String(raw);
+}
+
+async function aggregateCurrencies(session, filter) {
+  const res = (await portal("/deals/aggregate", {
+    method: "POST",
+    body: {
+      aggregate: [{ field: "*", function: "count" }, { field: "amount", function: "sum" }],
+      groupBy: "currency",
+      ...(Object.keys(filter).length ? { filter } : {}),
+    },
+    auth: session.auth,
+  })) || {};
+  const groups = Array.isArray(res.groups) ? res.groups : [];
+  const out = [];
+  for (const g of groups) {
+    const code = groupKeyOf(g, "currency");
+    if (!code) continue;
+    const count = aggregateValue(g, "*", "count");
+    const sum = aggregateValue(g, "amount", "sum");
+    out.push({ code: code.toUpperCase(), count: count.value, countPresent: count.present, sum: sum.value, sumPresent: sum.present });
+  }
+  out.sort((a, b) => (b.count - a.count) || a.code.localeCompare(b.code));
+  return { currencies: out, truncated: Boolean(res.meta && res.meta.truncated) };
+}
+
+async function buildPeriod(session, scope, from, to, currencyParam) {
   const viewerId = session.userId != null ? session.userId : null;
-  const key = periodKey(session, scope, from, to, viewerId);
+  const key = periodKey(session, scope, from, to, viewerId, currencyParam);
   const entry = periodCache.get(key) || { data: null, at: 0, error: null, truncated: false, building: true };
   entry.building = true;
   periodCache.set(key, entry);
@@ -484,33 +532,46 @@ async function buildPeriod(session, scope, from, to) {
     const ctx = await ensureContext(session);
     const filter = visibleFilter(scope, from, to, viewerId);
 
-    // Агрегация по стадиям: количество и сумма. Числа — только из /deals/aggregate.
+    // Валюты: денежные итоги по разным валютам нельзя складывать без конвертации.
+    const currencyAgg = await aggregateCurrencies(session, filter);
+    const currencies = currencyAgg.currencies;
+    const wanted = currencyParam && currencies.some((c) => c.code === currencyParam) ? currencyParam : null;
+    const target = wanted ? currencies.find((c) => c.code === wanted) : (currencies[0] || null);
+    const currency = target ? target.code : null;
+
+    // Разбивка по стадиям — только по выбранной валюте, иначе суммы смешаются.
+    const stageFilter = { ...filter, ...(currency ? { currency } : {}) };
     const agg = (await portal("/deals/aggregate", {
       method: "POST",
       body: {
         aggregate: [{ field: "*", function: "count" }, { field: "amount", function: "sum" }],
         groupBy: "stageId",
-        ...(Object.keys(filter).length ? { filter } : {}),
+        ...(Object.keys(stageFilter).length ? { filter: stageFilter } : {}),
       },
       auth: session.auth,
     })) || {};
     const groups = Array.isArray(agg.groups) ? agg.groups : [];
     const aggMeta = agg.meta || {};
-    const truncated = Boolean(aggMeta.truncated);
+    const truncated = Boolean(aggMeta.truncated) || currencyAgg.truncated;
 
-    let totalCount = Number.isFinite(Number(agg.count)) ? Number(agg.count) : 0;
     const byStage = [];
     let openSum = 0;
     let openCount = 0;
     let wonCount = 0;
     let wonSum = 0;
     let totalSum = 0;
+    let totalCount = 0;
+    let sumsAvailable = true;
     for (const g of groups) {
-      const code = g.stageId != null ? String(g.stageId) : (g.key != null ? String(g.key) : null);
+      const code = groupKeyOf(g, "stageId");
       if (code == null) continue;
       const info = stageInfo(ctx, code);
-      const count = Number.isFinite(Number(g.count)) ? Number(g.count) : 0;
-      const sum = Number.isFinite(Number(g.amount ?? g.sum)) ? Number(g.amount ?? g.sum) : 0;
+      const countAgg = aggregateValue(g, "*", "count");
+      const sumAgg = aggregateValue(g, "amount", "sum");
+      const count = countAgg.value;
+      const sum = sumAgg.value;
+      if (!sumAgg.present) sumsAvailable = false;
+      totalCount += count;
       if (isOpenSemantics(info.semantics)) { openSum += sum; openCount += count; }
       if (info.semantics === "S") { wonCount += count; wonSum += sum; }
       totalSum += sum;
@@ -521,16 +582,18 @@ async function buildPeriod(session, scope, from, to) {
         sort: info.sort,
         count,
         sum,
+        sumPresent: sumAgg.present,
       });
     }
-    if (!totalCount) totalCount = byStage.reduce((acc, s) => acc + s.count, 0);
+    if (!totalCount && target) totalCount = target.count;
+    if (target && !target.sumPresent) sumsAvailable = false;
     byStage.sort((a, b) => (a.sort - b.sort) || a.name.localeCompare(b.name, "ru"));
 
-    // Последние 20 сделок за период.
+    // Последние 20 сделок — по той же валюте, что и показатели.
     const recentRows = await portal("/deals/search", {
       method: "POST",
       body: {
-        ...(Object.keys(filter).length ? { filter } : {}),
+        ...(Object.keys(stageFilter).length ? { filter: stageFilter } : {}),
         sort: { createdAt: "desc" },
         limit: 20,
         select: ["id", "title", "amount", "currency", "stageId", "assignedById", "createdAt"],
@@ -541,8 +604,8 @@ async function buildPeriod(session, scope, from, to) {
     const recent = recentList.map((d) => ({
       id: d.id,
       title: d.title || `Сделка #${d.id}`,
-      amount: Number.isFinite(Number(d.amount)) ? Number(d.amount) : 0,
-      currency: d.currency || "RUB",
+      amount: Number.isFinite(Number(d.amount)) ? Number(d.amount) : null,
+      currency: d.currency || currency || null,
       stageId: d.stageId != null ? String(d.stageId) : "",
       stageName: d.stageId != null ? stageInfo(ctx, d.stageId).name : "—",
       responsible: d.assignedById != null ? (ctx.users.get(d.assignedById) || `Пользователь #${d.assignedById}`) : "Не назначен",
@@ -550,12 +613,16 @@ async function buildPeriod(session, scope, from, to) {
       createdAt: d.createdAt || null,
     }));
 
-    const avgCheck = totalCount > 0 ? totalSum / totalCount : 0;
+    // Средний чек — только когда суммы реально пришли и сделки есть.
+    const avgCheck = sumsAvailable && totalCount > 0 ? totalSum / totalCount : null;
     entry.data = {
       generatedAt: new Date().toISOString(),
       scope,
       from,
       to,
+      currency,
+      currencies: currencies.map((c) => ({ code: c.code, count: c.count, sum: c.sum, sumPresent: c.sumPresent })),
+      multiCurrency: currencies.length > 1,
       totals: {
         totalCount,
         totalSum,
@@ -564,6 +631,7 @@ async function buildPeriod(session, scope, from, to) {
         wonCount,
         wonSum,
         avgCheck,
+        amountsAvailable: sumsAvailable,
       },
       funnel: byStage,
       recent,
@@ -572,7 +640,7 @@ async function buildPeriod(session, scope, from, to) {
     entry.at = Date.now();
     entry.error = null;
     entry.truncated = truncated;
-    console.log(`[period] ${key} built: ${totalCount} deals, ${byStage.length} stages, ${recent.length} recent`);
+    console.log(`[period] ${key} built: ${totalCount} deals, ${byStage.length} stages, ${recent.length} recent, currency=${currency || "—"}, sums=${sumsAvailable}`);
   } catch (err) {
     entry.error = {
       kind: err.kind || "portal_error", message: err.message, code: err.code ?? null,
@@ -663,18 +731,20 @@ const server = http.createServer(async (req, res) => {
       const rawTo = url.searchParams.get("to") || "";
       const from = /^\d{4}-\d{2}-\d{2}$/.test(rawFrom) ? rawFrom : "";
       const to = /^\d{4}-\d{2}-\d{2}$/.test(rawTo) ? rawTo : "";
+      const rawCurrency = url.searchParams.get("currency") || "";
+      const currencyParam = /^[A-Za-z]{3}$/.test(rawCurrency) ? rawCurrency.toUpperCase() : "";
       const viewerId = scope === "mine" ? session.userId : null;
-      const key = periodKey(session, scope, from, to, viewerId);
+      const key = periodKey(session, scope, from, to, viewerId, currencyParam);
       const entry = periodCache.get(key) || { data: null, at: 0, error: null, truncated: false, building: false };
       const meta = {
-        scope, from, to, building: entry.building, accessMode: ACCESS_MODE,
+        scope, from, to, currency: currencyParam || null, building: entry.building, accessMode: ACCESS_MODE,
         updatedAt: entry.at ? new Date(entry.at).toISOString() : null,
         ageMs: entry.at ? Date.now() - entry.at : null,
         warning: entry.error ? failureText(entry.error) : (entry.truncated ? "Срок слишком широкий, показатели посчитаны по неполному срезу — сузьте период для точности." : null),
       };
       if (entry.data) {
         if (Date.now() - entry.at > SNAPSHOT_REFRESH_MS && !entry.building) {
-          void buildPeriod(session, scope, from, to);
+          void buildPeriod(session, scope, from, to, currencyParam);
         }
         res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
         res.end(JSON.stringify({ ...entry.data, meta }));
@@ -682,7 +752,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (!entry.building) {
         periodCache.set(key, { data: null, at: 0, error: null, truncated: false, building: true });
-        void buildPeriod(session, scope, from, to);
+        void buildPeriod(session, scope, from, to, currencyParam);
       }
       const loadingMeta = { ...meta, building: true };
       res.writeHead(202, { "Content-Type": "application/json" });

@@ -108,6 +108,7 @@ body {
 .chip-on { background: var(--accent); border-color: var(--accent); color: #fff; }
 .chip-on:hover { color: #fff; }
 .chip-sep { width: 1px; height: 20px; background: var(--line); margin: 0 6px; }
+.cur-label { font: 600 12px var(--sans); color: var(--ink-soft); margin-right: 2px; }
 .datefield { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-soft); font-size: 12.5px; }
 .datefield input {
   border: 1px solid var(--line); background: var(--card); color: var(--ink);

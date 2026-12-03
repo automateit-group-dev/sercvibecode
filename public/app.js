@@ -10,7 +10,8 @@ const state = {
   portal: "",
   me: null,
   accessMode: null,
-  currency: "RUB",
+  currency: "",
+  currencies: [],
   timer: null,
 };
 
@@ -44,11 +45,15 @@ function resolvePreset(name) {
 
 // ---- money / numbers ----
 function moneyFmt(amount, currency) {
-  const cur = currency || state.currency || "RUB";
+  // Нет значения — показываем прочерк, а не ноль: отсутствующая сумма и нулевая
+  // сумма сделки — разные вещи.
+  if (amount === null || amount === undefined || !Number.isFinite(Number(amount))) return "—";
+  const cur = currency || state.currency;
+  if (!cur) return new Intl.NumberFormat("ru-RU").format(Math.round(Number(amount)));
   try {
-    return new Intl.NumberFormat("ru-RU", { style: "currency", currency: cur, maximumFractionDigits: 0 }).format(amount);
+    return new Intl.NumberFormat("ru-RU", { style: "currency", currency: cur, maximumFractionDigits: 0 }).format(Number(amount));
   } catch {
-    return `${new Intl.NumberFormat("ru-RU").format(Math.round(amount))} ₽`;
+    return `${new Intl.NumberFormat("ru-RU").format(Math.round(Number(amount)))} ${cur}`;
   }
 }
 function numFmt(n) { return new Intl.NumberFormat("ru-RU").format(Math.round(n)); }
@@ -115,16 +120,18 @@ function showUpdated(meta) {
 }
 
 // ---- rendering ----
-function setKpis(open, won, avg, loading) {
+function setKpis(open, won, avg, loading, amountsAvailable) {
+  const moneyOk = amountsAvailable !== false && !loading;
+  const curLabel = state.currency ? `, ${state.currency}` : "";
   const openAmt = loading ? "—" : moneyFmt(open.sum, state.currency);
-  const openSub = loading ? "" : `${numFmt(open.count)} ${plural(open.count, "сделка", "сделки", "сделок")} открыто в периоде`;
+  const openSub = loading ? "" : `${numFmt(open.count)} ${plural(open.count, "сделка", "сделки", "сделок")} открыто в периоде${curLabel}`;
   const wonSub = loading ? "" : `сумма ${moneyFmt(won.sum, state.currency)}`;
-  const avgSub = loading ? "" : "средняя сумма сделки в периоде";
+  const avgSub = loading ? "" : (moneyOk ? `средняя сумма сделки${curLabel}` : "средняя сумма недоступна: портал не вернул суммы");
   $("kpiOpen").textContent = openAmt;
   $("kpiOpenSub").textContent = openSub;
   $("kpiWon").textContent = loading ? "—" : numFmt(won.count);
   $("kpiWonSub").textContent = wonSub;
-  $("kpiAvg").textContent = loading ? "—" : moneyFmt(avg, state.currency);
+  $("kpiAvg").textContent = loading ? "—" : (moneyOk ? moneyFmt(avg, state.currency) : "—");
   $("kpiAvgSub").textContent = avgSub;
 }
 
@@ -152,7 +159,8 @@ function renderFunnel(funnel) {
     row.className = `funnel-row sem-${s.semantics}`;
     row.style.opacity = "0";
     row.style.transform = "translateY(4px)";
-    const pct = s.sum > 0 ? Math.max(2, (s.sum / maxSum) * 100) : 0;
+    const sumOk = s.sumPresent !== false && Number.isFinite(Number(s.sum));
+    const pct = sumOk && s.sum > 0 ? Math.max(2, (s.sum / maxSum) * 100) : 0;
     const tag = SEM_TEXT[s.semantics] || "В работе";
     row.innerHTML =
       `<div class="funnel-name"><b></b><span class="funnel-tag"></span></div>` +
@@ -160,7 +168,7 @@ function renderFunnel(funnel) {
       `<div class="funnel-nums"><div class="f-amt"></div><div class="f-cnt"></div></div>`;
     row.querySelector("b").textContent = s.name;
     row.querySelector(".funnel-tag").textContent = tag;
-    row.querySelector(".f-amt").textContent = moneyFmt(s.sum, state.currency);
+    row.querySelector(".f-amt").textContent = sumOk ? moneyFmt(s.sum, state.currency) : "—";
     row.querySelector(".f-cnt").textContent = `${numFmt(s.count)} ${plural(s.count, "сделка", "сделки", "сделок")}`;
     el.appendChild(row);
     requestAnimationFrame(() => {
@@ -225,6 +233,9 @@ function semOf(code) { return lastSemantics[code] || ""; }
 
 function render(json) {
   lastJson = json;
+  state.currency = json.currency || "";
+  state.currencies = Array.isArray(json.currencies) ? json.currencies : [];
+  renderCurrencySwitcher(json);
   if (json.funnel) {
     lastSemantics = {};
     json.funnel.forEach((s) => { lastSemantics[s.code] = s.semantics; });
@@ -235,10 +246,35 @@ function render(json) {
       { sum: json.totals.wonSum, count: json.totals.wonCount },
       json.totals.avgCheck,
       false,
+      json.totals.amountsAvailable,
     );
   }
   renderFunnel(json.funnel);
   renderRecent(json.recent);
+}
+
+// Валюты показываем явно: денежные итоги по разным валютам не складываются,
+// а расчёт всегда ведётся по одной выбранной валюте.
+function renderCurrencySwitcher(json) {
+  const box = $("currencyGroup");
+  if (!box) return;
+  const list = Array.isArray(json.currencies) ? json.currencies : [];
+  if (list.length <= 1) { box.hidden = true; box.innerHTML = ""; return; }
+  box.hidden = false;
+  box.innerHTML = "";
+  const caption = document.createElement("span");
+  caption.className = "cur-label";
+  caption.textContent = "Валюта:";
+  box.appendChild(caption);
+  list.forEach((c) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip" + (c.code === json.currency ? " chip-on" : "");
+    btn.dataset.currency = c.code;
+    btn.textContent = c.code;
+    btn.title = `${numFmt(c.count)} ${plural(c.count, "сделка", "сделки", "сделок")} в этой валюте`;
+    box.appendChild(btn);
+  });
 }
 
 // ---- data loading ----
@@ -246,6 +282,7 @@ async function loadDashboard() {
   const q = new URLSearchParams({ scope: state.scope });
   if (state.from) q.set("from", state.from);
   if (state.to) q.set("to", state.to);
+  if (state.currency) q.set("currency", state.currency);
   let res, json;
   try {
     res = await fetch("/api/dashboard?" + q.toString(), { cache: "no-store" });
@@ -351,6 +388,16 @@ function bindEvents() {
     c.addEventListener("click", () => onPresetClick(c.dataset.preset));
   });
   $("applyCustom").addEventListener("click", onCustomApply);
+  const currencyBox = $("currencyGroup");
+  if (currencyBox) {
+    currencyBox.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-currency]");
+      if (!btn) return;
+      state.currency = btn.dataset.currency;
+      showLoading();
+      loadDashboard();
+    });
+  }
   [$("fromDate"), $("toDate")].forEach((el) => {
     el.addEventListener("change", () => {
       if (el.value) state.preset = "custom";
