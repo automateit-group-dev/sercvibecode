@@ -135,18 +135,20 @@ function showUpdated(meta) {
 }
 
 // ---- rendering ----
-function setKpis(open, won, avg, loading, amountsAvailable) {
+function setKpis(open, won, avg, loading, amountsAvailable, partial) {
   const moneyOk = amountsAvailable !== false && !loading;
   const curLabel = state.currency ? `, ${state.currency}` : "";
+  const partialNote = partial ? " · по частичной выборке" : "";
+  const approx = partial ? "≈ " : "";
   const openAmt = loading ? "—" : moneyFmt(open.sum, state.currency);
-  const openSub = loading ? "" : `${numFmt(open.count)} ${plural(open.count, "сделка", "сделки", "сделок")} открыто в периоде${curLabel}`;
-  const wonSub = loading ? "" : `сумма ${moneyFmt(won.sum, state.currency)}`;
-  const avgSub = loading ? "" : (moneyOk ? `средняя сумма сделки${curLabel}` : "средняя сумма недоступна: портал не вернул суммы");
-  $("kpiOpen").textContent = openAmt;
+  const openSub = loading ? "" : `${numFmt(open.count)} ${plural(open.count, "сделка", "сделки", "сделок")} открыто в периоде${curLabel}${partialNote}`;
+  const wonSub = loading ? "" : `сумма ${moneyFmt(won.sum, state.currency)}${partialNote}`;
+  const avgSub = loading ? "" : (moneyOk ? `средняя сумма сделки${curLabel}${partialNote}` : "средняя сумма недоступна: портал не вернул суммы");
+  $("kpiOpen").textContent = loading ? "—" : (moneyOk ? approx + openAmt : "—");
   $("kpiOpenSub").textContent = openSub;
-  $("kpiWon").textContent = loading ? "—" : numFmt(won.count);
+  $("kpiWon").textContent = loading ? "—" : (partial ? "≈ " : "") + numFmt(won.count);
   $("kpiWonSub").textContent = wonSub;
-  $("kpiAvg").textContent = loading ? "—" : (moneyOk ? moneyFmt(avg, state.currency) : "—");
+  $("kpiAvg").textContent = loading ? "—" : (moneyOk && avg != null ? approx + moneyFmt(avg, state.currency) : "—");
   $("kpiAvgSub").textContent = avgSub;
 }
 
@@ -171,12 +173,14 @@ function renderFunnel(funnel) {
   el.innerHTML = "";
   funnel.forEach((s, i) => {
     const row = document.createElement("div");
-    row.className = `funnel-row sem-${s.semantics}`;
+    const stageKnown = s.known !== false;
+    row.className = `funnel-row ${stageKnown ? `sem-${s.semantics}` : "sem-unknown"}`;
     row.style.opacity = "0";
     row.style.transform = "translateY(4px)";
     const sumOk = s.sumPresent !== false && Number.isFinite(Number(s.sum));
     const pct = sumOk && s.sum > 0 ? Math.max(2, (s.sum / maxSum) * 100) : 0;
-    const tag = SEM_TEXT[s.semantics] || "В работе";
+    // Неизвестная стадия не выдаётся за «в работе» — она так и подписана.
+    const tag = stageKnown ? (SEM_TEXT[s.semantics] || "В работе") : "стадия неизвестна";
     row.innerHTML =
       `<div class="funnel-name"><b></b><span class="funnel-tag"></span></div>` +
       `<div class="funnel-track"><div class="funnel-fill" style="width:0%"></div></div>` +
@@ -262,6 +266,7 @@ function render(json) {
       json.totals.avgCheck,
       false,
       json.totals.amountsAvailable,
+      json.totals.partial,
     );
   }
   renderFunnel(json.funnel);

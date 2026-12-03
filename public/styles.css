@@ -182,6 +182,7 @@ body {
 }
 .funnel-row.sem-S .funnel-fill { background: linear-gradient(90deg, var(--amber), #d69947); }
 .funnel-row.sem-F .funnel-fill { background: linear-gradient(90deg, #b35747, #d47f6a); }
+.funnel-row.sem-unknown .funnel-fill { background: linear-gradient(90deg, #8b8f99, #b3b7c0); }
 .funnel-nums { text-align: right; font-family: var(--mono); font-size: 13px; white-space: nowrap; }
 .funnel-nums .f-amt { font-weight: 600; }
 .funnel-nums .f-cnt { color: var(--ink-soft); }
@@ -205,6 +206,7 @@ table.deals { width: 100%; border-collapse: collapse; }
 }
 .stage-pill.sem-S { background: #f3ecdb; border-color: #e3d3a6; color: #7a5a1f; }
 .stage-pill.sem-F { background: #f6e7e3; border-color: #e6c6bd; color: #8a3a2e; }
+.stage-pill.sem-null { background: var(--paper-2); border-color: var(--line); color: var(--ink-soft); }
 .resp { font-size: 13.5px; color: var(--ink-soft); white-space: nowrap; }
 .resp .me { color: var(--accent-ink); font-weight: 600; }
 .date { font-family: var(--mono); font-size: 12px; color: var(--ink-soft); white-space: nowrap; }

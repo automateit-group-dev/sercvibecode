@@ -402,6 +402,9 @@ async function loadContext(session, ctx) {
   } catch (err) {
     console.log(`[ctx] users failed (${contextKey(session)}): ${err.kind} — ${err.message}`);
   }
+  // Справочник стадий: отдельно фиксируем, удалось ли его прочитать. Если нет,
+  // семантика стадий неизвестна, и считать такие сделки «в работе» нельзя.
+  let stagesOk = false;
   try {
     let categories = [];
     try {
@@ -411,6 +414,7 @@ async function loadContext(session, ctx) {
       console.log(`[ctx] deal-categories failed (${contextKey(session)}): ${err.kind} — ${err.message}`);
     }
     await loadStages(ctx, "DEAL_STAGE", session.auth);
+    stagesOk = ctx.stages.size > 0;
     for (const c of categories) {
       if (c && c.id != null) {
         try { await loadStages(ctx, `DEAL_STAGE_${c.id}`, session.auth); } catch { /* non-fatal */ }
@@ -419,6 +423,7 @@ async function loadContext(session, ctx) {
   } catch (err) {
     console.log(`[ctx] stages failed (${contextKey(session)}): ${err.kind} — ${err.message}`);
   }
+  ctx.stagesOk = stagesOk;
   ctx.ready = true;
   ctx.loadedAt = Date.now();
 }
@@ -436,15 +441,21 @@ async function ensureContext(session) {
   return ctx;
 }
 
+// Возвращает known: true только для стадии из справочника (или известного кода).
+// У неизвестной стадии semantics = null: её нельзя отнести ни к «в работе», ни к
+// «выиграно», ни к «провал» — иначе KPI считались бы по догадке.
 function stageInfo(ctx, code) {
-  const info = ctx?.stages?.get(String(code));
-  if (info) return info;
-  const fb = FALLBACK_STAGES[String(code)] || { name: String(code), semantics: "" };
-  return { name: fb.name, semantics: fb.semantics, sort: Infinity };
+  const key = String(code);
+  const info = ctx?.stages?.get(key);
+  if (info) return { ...info, known: true };
+  const fb = FALLBACK_STAGES[key];
+  // Код из стандартного набора известен и без справочника — его семантику не угадываем.
+  if (fb) return { name: fb.name, semantics: fb.semantics, sort: Infinity, known: true };
+  return { name: `Стадия ${key}`, semantics: null, sort: Infinity, known: false };
 }
 
 function isOpenSemantics(sem) {
-  return sem === "" || sem === "P";
+  return sem === "P" || sem === "O" || sem === "PREPARATION" ? true : (sem === "" ? true : false);
 }
 
 // ---- per-period cache -------------------------------------------------------
@@ -578,6 +589,9 @@ async function buildPeriod(session, scope, from, to, currencyParam) {
     let totalSum = 0;
     let totalCount = 0;
     let sumsAvailable = true;
+    let countsAvailable = true;
+    let unknownStageCount = 0;
+    let unknownStageSum = 0;
     for (const g of groups) {
       const code = groupKeyOf(g, "stageId");
       if (code == null) continue;
@@ -586,24 +600,39 @@ async function buildPeriod(session, scope, from, to, currencyParam) {
       const sumAgg = aggregateValue(g, "amount", "sum");
       const count = countAgg.value;
       const sum = sumAgg.value;
+      if (!countAgg.present) countsAvailable = false;
       if (!sumAgg.present) sumsAvailable = false;
       totalCount += count;
-      if (isOpenSemantics(info.semantics)) { openSum += sum; openCount += count; }
-      if (info.semantics === "S") { wonCount += count; wonSum += sum; }
       totalSum += sum;
+      if (!info.known) {
+        // Стадия не из справочника (справочник недоступен или стадия неизвестна):
+        // не относим её ни к «в работе», ни к «выиграно» — считаем отдельно.
+        unknownStageCount += count;
+        unknownStageSum += sum;
+      } else {
+        if (isOpenSemantics(info.semantics)) { openSum += sum; openCount += count; }
+        if (info.semantics === "S") { wonCount += count; wonSum += sum; }
+      }
       byStage.push({
         code,
         name: info.name,
         semantics: info.semantics,
+        known: info.known,
         sort: info.sort,
         count,
         sum,
         sumPresent: sumAgg.present,
       });
     }
-    if (!totalCount && target) totalCount = target.count;
     if (target && !target.sumPresent) sumsAvailable = false;
     byStage.sort((a, b) => (a.sort - b.sort) || a.name.localeCompare(b.name, "ru"));
+
+    // Полнота данных: сверяем счёт групп со счётом агрегата по валюте. Если числа
+    // расходятся — группы обрезаны, и KPI по ним частичные.
+    const expectedCount = target && target.countPresent ? target.count : null;
+    const countMismatch = expectedCount != null && expectedCount !== totalCount;
+    const stagesComplete = Boolean(ctx.stagesOk && ctx.stages.size > 0);
+    const partial = truncated || !sumsAvailable || !countsAvailable || countMismatch || !stagesComplete;
 
     // Последние 20 сделок — по той же валюте, что и показатели.
     const recentRows = await portal("/deals/search", {
@@ -629,8 +658,11 @@ async function buildPeriod(session, scope, from, to, currencyParam) {
       createdAt: d.createdAt || null,
     }));
 
-    // Средний чек — только когда суммы реально пришли и сделки есть.
-    const avgCheck = sumsAvailable && totalCount > 0 ? totalSum / totalCount : null;
+    // Средний чек — сумма и количество из ОДНОЙ выборки (те же группы), поэтому
+    // частичный счёт по всему периоду сюда не подставляется. Если выборка неполная,
+    // показатель помечается как частичный.
+    const avgCheck = sumsAvailable && countsAvailable && totalCount > 0 ? totalSum / totalCount : null;
+    const avgPartial = truncated || countMismatch;
     entry.data = {
       generatedAt: new Date().toISOString(),
       scope,
@@ -639,6 +671,17 @@ async function buildPeriod(session, scope, from, to, currencyParam) {
       currency,
       currencies: currencies.map((c) => ({ code: c.code, count: c.count, sum: c.sum, sumPresent: c.sumPresent })),
       multiCurrency: currencies.length > 1,
+      completeness: {
+        truncated,
+        stagesComplete,
+        sumsAvailable,
+        countsAvailable,
+        countMismatch,
+        expectedCount,
+        unknownStageCount,
+        unknownStageSum,
+        partial,
+      },
       totals: {
         totalCount,
         totalSum,
@@ -647,7 +690,9 @@ async function buildPeriod(session, scope, from, to, currencyParam) {
         wonCount,
         wonSum,
         avgCheck,
+        avgPartial,
         amountsAvailable: sumsAvailable,
+        partial,
       },
       funnel: byStage,
       recent,
@@ -656,7 +701,7 @@ async function buildPeriod(session, scope, from, to, currencyParam) {
     entry.at = Date.now();
     entry.error = null;
     entry.truncated = truncated;
-    console.log(`[period] ${key} built: ${totalCount} deals, ${byStage.length} stages, ${recent.length} recent, currency=${currency || "—"}, sums=${sumsAvailable}`);
+    console.log(`[period] ${key} built: ${totalCount} deals, ${byStage.length} stages, ${recent.length} recent, currency=${currency || "—"}, sums=${sumsAvailable}, partial=${partial}${unknownStageCount ? `, unknownStages=${unknownStageCount}` : ""}`);
   } catch (err) {
     entry.error = {
       kind: err.kind || "portal_error", message: err.message, code: err.code ?? null,
@@ -701,6 +746,20 @@ function sendFailure(res, error, retryAfterMs) {
     hint,
     ...(Number.isFinite(retryAfterMs) ? { retryAfterMs } : {}),
   }));
+}
+
+// Предупреждение о неполноте: показываем, почему KPI частичные, а не молчим.
+function completenessWarning(data) {
+  const c = data && data.completeness;
+  if (!c || !c.partial) return null;
+  const parts = [];
+  if (c.truncated) parts.push("портал вернул неполный срез — сузьте период");
+  if (!c.stagesComplete) parts.push("справочник стадий недоступен, часть сделок не отнесена к «в работе» или «выиграно»");
+  if (c.countMismatch) parts.push("счёт сделок в группах не совпал с общим — показатели посчитаны по частичной выборке");
+  if (!c.sumsAvailable) parts.push("портал не вернул суммы — денежные показатели недоступны");
+  if (!parts.length) parts.push("данные неполные");
+  const unknown = c.unknownStageCount ? ` Сделок с неизвестной стадией: ${c.unknownStageCount}.` : "";
+  return `Показатели по частичной выборке: ${parts.join("; ")}.${unknown}`;
 }
 
 const server = http.createServer(async (req, res) => {
@@ -783,7 +842,7 @@ const server = http.createServer(async (req, res) => {
         scope, from, to, currency: currencyParam || null, building: entry.building, accessMode: ACCESS_MODE,
         updatedAt: entry.at ? new Date(entry.at).toISOString() : null,
         ageMs: entry.at ? Date.now() - entry.at : null,
-        warning: entry.error ? failureText(entry.error) : (entry.truncated ? "Срок слишком широкий, показатели посчитаны по неполному срезу — сузьте период для точности." : null),
+        warning: entry.error ? failureText(entry.error) : completenessWarning(entry.data),
       };
 
       // Отказ доступа (сессия/права): прежний снимок недействителен — удаляем его и
